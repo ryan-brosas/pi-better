@@ -5,7 +5,20 @@ import { basename, join, resolve } from "node:path";
 import type { Readable } from "node:stream";
 import type { ExtensionAPI, ExtensionContext, JsonAgentSessionEvent, SessionEntry, SessionHeader, Theme } from "@earendil-works/pi-coding-agent";
 import { getKeybindings, isKeyRelease, Loader, type TUI, type TuiAltScreen, type TuiMainScreen, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
-import { BRIEF_MARK, buildBriefTask, buildHelperTask, HELPER_ENV, helperExitError, helperModelArgs, helperToolBlock, parseMarkedPrompt, replyProgress } from "./better.ts";
+import {
+	BRIEF_MARK,
+	buildBriefTask,
+	buildHelperTask,
+	extractHcRunBrief,
+	HELPER_ENV,
+	helperExitError,
+	helperModelArgs,
+	helperToolBlock,
+	parseFabricPayloads,
+	parseMarkedPrompt,
+	replaceHcRunBrief,
+	replyProgress,
+} from "./better.ts";
 
 const HELPER_TIMEOUT_MS = 20 * 60 * 1000;
 const WIDGET = "better";
@@ -110,12 +123,39 @@ function shortPath(path: string, projectDirs: readonly string[]): string {
 	return path.startsWith("/") ? basename(path) : path;
 }
 
+function fabricExecLabel(args: any): string {
+	const display = args?.display;
+	if (typeof display === "string" && display.trim()) return display.trim();
+	if (display && typeof display === "object" && typeof display.name === "string" && display.name.trim()) return display.name.trim();
+	if (typeof args?.code === "string") {
+		const call = args.code.match(/\b(pi|extensions|agents|mesh|tools)\s*\.\s*([a-zA-Z0-9_]+)\s*\(/);
+		if (call) return `${call[1]}.${call[2]}`;
+	}
+	return "fabric_exec";
+}
+
 function toolLabel(name: string, args: any, projectDirs: readonly string[]): string {
 	let label = name;
-	if (name === "bash" && typeof args?.command === "string") {
+	if (name === "fabric_exec") {
+		label = fabricExecLabel(args);
+	} else if (name === "bash" && typeof args?.command === "string") {
 		const parts: string[] = (args.command.match(/(?:'[^']*'|"[^"]*"|(?<!&)&(?!&)|[^'"|;&\n])+/g) ?? []).map((part: string) => part.trim().replace(/^(\w+=\S*\s+)+/, ""));
 		const first = parts.find((part) => part && !/^(cd\s|\w+=\S*$)/.test(part)) ?? "";
 		label = first.replace(/(?<![\w.~$>:/])\/(?!dev\/)[\w.@+-]+(?:\/[\w.@+-]*)*/g, (path) => shortPath(path, projectDirs));
+	} else if (name.startsWith("fovea_")) {
+		const target =
+			typeof args?.symbol === "string" && args.symbol.trim() ? args.symbol.trim()
+			: typeof args?.path === "string" ? shortPath(args.path, projectDirs)
+			: typeof args?.root === "string" ? shortPath(args.root, projectDirs)
+			: undefined;
+		if (target) label = `${name} ${target}`;
+	} else if (name === "contour_review") {
+		const root = typeof args?.root === "string" ? shortPath(args.root, projectDirs) : ".";
+		label = `${name} ${root}`;
+	} else if (name === "web_search" || name === "openai_websearch") {
+		if (typeof args?.query === "string" && args.query.trim()) label = `${name} ${args.query.trim()}`;
+	} else if (name === "web_fetch") {
+		if (typeof args?.url === "string" && args.url.trim()) label = `${name} ${args.url.trim()}`;
 	} else {
 		const path = typeof args?.path === "string" ? shortPath(args.path, projectDirs) : ".";
 		const target = path === "." ? args?.pattern : path;
@@ -207,6 +247,9 @@ export class HelperProgress extends Loader {
 const promptCompletions = (prefix: string) =>
 	prefix.trim() ? null : [{ value: "", label: "<prompt>", description: "The prompt to deepen. Leave it out to deepen the task in progress." }];
 
+const briefCompletions = (prefix: string) =>
+	prefix.trim() ? null : [{ value: "", label: "<brief>", description: "The subagent/worker brief to verify against the repo before launch." }];
+
 function lastAssistantText(entries: readonly SessionEntry[]): string {
 	for (let i = entries.length - 1; i >= 0; i--) {
 		const entry = entries[i];
@@ -245,17 +288,7 @@ export default function (pi: ExtensionAPI) {
 	let briefsChecking = 0;
 	let boomerangRunning = false;
 
-	if (process.env[HELPER_ENV]) pi.on("tool_call", (event) => helperToolBlock(event.toolName, pi.getActiveTools()));
-	// A subagent brief that starts with "/better" is checked on a copy of this chat before the subagent starts, the
-	// way /better works on a person's prompt. pi-subagents offers each workflow child (scripts, parallel, tasks and
-	// chain, after {previous} is filled in) as its own subagent_launch call; a single child is the subagent call.
-	// Throwing blocks that start, so a failure or Esc never sends the subagent the unchecked brief.
-	else pi.on("tool_call", async (event, ctx) => {
-		const input = event.input as { agent?: unknown; task?: unknown; cwd?: unknown; action?: unknown; resume?: unknown };
-		const single = event.toolName === "subagent" && typeof input.agent === "string" && input.action === undefined;
-		if (!(single || event.toolName === "subagent_launch") || input.resume !== undefined) return;
-		if (typeof input.task !== "string" || !BRIEF_MARK.test(input.task)) return;
-		const brief = input.task.replace(BRIEF_MARK, "").trim();
+	const checkSubagentBrief = async (ctx: ExtensionContext, brief: string, targetCwd: string, meta?: Record<string, unknown>): Promise<string> => {
 		if (!brief) throw new Error("A /better subagent brief needs the brief after /better.");
 		const signal = ctx.signal ? AbortSignal.any([ctx.signal, briefRuns.signal]) : briefRuns.signal;
 		const sessionFile = ctx.sessionManager.getSessionFile();
@@ -265,12 +298,10 @@ export default function (pi: ExtensionAPI) {
 		showCount();
 		try {
 			const modelArgs = helperModelArgs((pi.getSettings() as { better?: unknown }).better, ctx.model && `${ctx.model.provider}/${ctx.model.id}`, ctx.thinkingLevel);
-			// The helper works where the subagent will, so the paths it checks are the subagent's.
-			const cwd = typeof input.cwd === "string" ? resolve(ctx.cwd, input.cwd) : ctx.cwd;
-			const reply = await askHelper(cwd, fork, modelArgs, buildBriefTask(briefCheck(), brief), signal, () => {});
+			const reply = await askHelper(targetCwd, fork, modelArgs, buildBriefTask(briefCheck(), brief), signal, () => {});
 			const checked = parseMarkedPrompt(reply);
-			pi.appendEntry("better", { prompt: brief, improved: checked, reply, subagent: true });
-			input.task = checked;
+			pi.appendEntry("better", { prompt: brief, improved: checked, reply, subagent: true, ...meta });
+			return checked;
 		} catch (error) {
 			if (error instanceof Cancelled) throw new Error("/better was cancelled, so the subagent didn't start.");
 			throw new Error(`/better couldn't check this subagent brief, so the subagent didn't start: ${error instanceof Error ? error.message : String(error)}`);
@@ -278,7 +309,49 @@ export default function (pi: ExtensionAPI) {
 			briefsChecking--;
 			if (briefRuns.signal.reason !== SHUTDOWN) showCount();
 		}
-	});
+	};
+
+	if (process.env[HELPER_ENV]) {
+		pi.on("tool_call", (event) => helperToolBlock(event.toolName, pi.getActiveTools(), event.input));
+	} else {
+		// Check `/better`-prefixed briefs before launch for:
+		// 1) pi-subagents (`subagent` / `subagent_launch`),
+		// 2) Pi Fabric `fabric_exec` payloads (`payloads.<key>: "/better ..."`),
+		// 3) direct `bash` `hc run` commands whose quoted task argument starts with `/better `.
+		pi.on("tool_call", async (event, ctx) => {
+			const input = event.input as Record<string, unknown>;
+
+			const single = event.toolName === "subagent" && typeof input.agent === "string" && input.action === undefined;
+			if ((single || event.toolName === "subagent_launch") && input.resume === undefined) {
+				if (typeof input.task !== "string" || !BRIEF_MARK.test(input.task)) return;
+				const brief = input.task.replace(BRIEF_MARK, "").trim();
+				const cwd = typeof input.cwd === "string" ? resolve(ctx.cwd, input.cwd) : ctx.cwd;
+				input.task = await checkSubagentBrief(ctx, brief, cwd);
+				return;
+			}
+
+			if (event.toolName === "fabric_exec") {
+				const parsed = parseFabricPayloads(input.payloads);
+				if (!parsed) return;
+				const keys = Object.keys(parsed.map).filter((key) => typeof parsed.map[key] === "string" && BRIEF_MARK.test(parsed.map[key]));
+				if (keys.length === 0) return;
+				for (const key of keys) {
+					const brief = parsed.map[key].replace(BRIEF_MARK, "").trim();
+					parsed.map[key] = await checkSubagentBrief(ctx, brief, ctx.cwd, { payloadKey: key });
+				}
+				if (parsed.asJsonString) input.payloads = JSON.stringify(parsed.map);
+				return;
+			}
+
+			if (event.toolName === "bash" && typeof input.command === "string") {
+				const hit = extractHcRunBrief(input.command);
+				if (!hit) return;
+				const cwd = hit.cwd ? resolve(ctx.cwd, hit.cwd) : ctx.cwd;
+				const checked = await checkSubagentBrief(ctx, hit.brief, cwd, { herdrRun: true });
+				input.command = replaceHcRunBrief(input.command, hit, checked);
+			}
+		});
+	}
 
 	pi.on("session_shutdown", (_event, ctx) => {
 		briefRuns.abort(SHUTDOWN);
@@ -288,99 +361,111 @@ export default function (pi: ExtensionAPI) {
 		ctx.ui.setWidget(WIDGET, undefined);
 	});
 
+	const runBackgroundHelper = async (command: "better" | "better-brief", args: string, ctx: ExtensionContext): Promise<void> => {
+		const prompt = args.trim();
+		const sessionFile = ctx.sessionManager.getSessionFile();
+		const fork = sessionFile !== undefined && existsSync(sessionFile) ? sessionFile : undefined;
+		if (command === "better-brief" && !prompt) {
+			ctx.ui.notify("/better-brief needs a brief to check: /better-brief <brief>", "error");
+			return;
+		}
+		if (!prompt && !fork) {
+			ctx.ui.notify("/better has no task to deepen yet; give it a prompt: /better <prompt>", "error");
+			return;
+		}
+		if (helperRun) {
+			const key = ctx.mode === "tui" && getKeybindings().getKeys("app.interrupt")[0];
+			ctx.ui.notify(`/better is already running; ${key || "/better-cancel"} stops it.`, "error");
+			return;
+		}
+		let modelArgs: string[];
+		try {
+			const chatModel = ctx.model && `${ctx.model.provider}/${ctx.model.id}`;
+			modelArgs = helperModelArgs((pi.getSettings() as { better?: unknown }).better, chatModel, ctx.thinkingLevel);
+		} catch (error) {
+			return failed(ctx, command, error);
+		}
+		// The helper reports the project by its real path (/private/tmp on macOS for /tmp). Resolved before the run
+		// is registered, so a deleted working folder fails here instead of leaving /better stuck "already running".
+		const projectDirs = [ctx.cwd, realpathSync(ctx.cwd)];
+		const run = new AbortController();
+		helperRun = run;
+		let widget: HelperProgress | undefined;
+		let stopListening: (() => void) | undefined;
+		if (ctx.mode === "tui") {
+			const startedAt = Date.now();
+			// Pi's two screens, which both track focus; the TUI interface widgets get doesn't expose it.
+			let tui: TuiMainScreen | TuiAltScreen | undefined;
+			ctx.ui.setWidget(WIDGET, (ui, theme) => {
+				tui = ui as TuiMainScreen | TuiAltScreen;
+				return (widget = new HelperProgress(ui, theme, projectDirs, startedAt));
+			});
+			// The first Esc Pi's input box passes on cancels /better; after that, Esc is Pi's again (stopping the agent,
+			// clearing a "!" line, and so on).
+			let swapped = false;
+			stopListening = ctx.ui.onTerminalInput((data): undefined => {
+				// Kitty terminals also report Esc's release, which Pi drops before the editor. A release, or a second Esc
+				// in the same chunk, arrives before the microtask restore below, so it must not swap again.
+				if (swapped || run.signal.aborted || isKeyRelease(data) || !getKeybindings().matches(data, "app.interrupt")) return;
+				const editor = tui?.getFocusedComponent() as { onEscape?: () => void } | null | undefined;
+				// Pi's editors have actionHandlers; a picker or dialog in focus keeps its own Esc.
+				if (!editor || !("actionHandlers" in editor)) return;
+				// The key still reaches the editor, which keeps Esc for itself when autocomplete or a vim mode needs it.
+				// Only the Esc it passes on to Pi goes to /better, and only for this key press.
+				swapped = true;
+				const piEscape = editor.onEscape;
+				const restore = () => {
+					if (swapped) editor.onEscape = piEscape;
+					swapped = false;
+				};
+				// Restoring right away lets a second Esc in the same chunk reach Pi.
+				editor.onEscape = () => {
+					restore();
+					run.abort();
+				};
+				queueMicrotask(restore);
+			});
+		}
+		const task = command === "better-brief" ? buildBriefTask(briefCheck(), prompt) : buildHelperTask(helper(), prompt);
+		const finished = (async () => {
+			try {
+				const reply = await askHelper(ctx.cwd, fork, modelArgs, task, run.signal, (event) => widget?.apply(event));
+				let improved: string;
+				try {
+					improved = parseMarkedPrompt(reply);
+				} catch (error) {
+					// Keep the reply, so the user can see what the helper said instead of the marked prompt.
+					pi.appendEntry("better", { prompt, reply, brief: command === "better-brief" || undefined });
+					const file = join(tmpdir(), `pi-better-reply-${Date.now()}.md`);
+					writeFileSync(file, reply);
+					throw new Error(`${(error as Error).message} The helper's whole reply is in ${file}`);
+				}
+				pi.appendEntry("better", { prompt, improved, reply, brief: command === "better-brief" || undefined });
+				handOver(pi, ctx, improved, reply);
+			} catch (error) {
+				if (run.signal.reason === SHUTDOWN) return;
+				if (error instanceof Cancelled) ctx.ui.notify(`/${command} cancelled; nothing was sent`, "info");
+				else failed(ctx, command, error);
+			} finally {
+				helperRun = undefined;
+				stopListening?.();
+				if (run.signal.reason !== SHUTDOWN) ctx.ui.setWidget(WIDGET, undefined);
+			}
+		})();
+		// Print and JSON mode exit once the command returns, so only the TUI and RPC run in the background.
+		if (!ctx.hasUI) await finished;
+	};
+
 	pi.registerCommand("better", {
 		description: "Deepen a prompt (or the current task) with a read-only helper in the background, then put the improved prompt in your input box",
 		getArgumentCompletions: promptCompletions,
-		handler: async (args, ctx) => {
-			const prompt = args.trim();
-			// A fork needs the session file, which Pi writes only once the conversation has history.
-			const sessionFile = ctx.sessionManager.getSessionFile();
-			const fork = sessionFile !== undefined && existsSync(sessionFile) ? sessionFile : undefined;
-			if (!prompt && !fork) {
-				ctx.ui.notify("/better has no task to deepen yet; give it a prompt: /better <prompt>", "error");
-				return;
-			}
-			if (helperRun) {
-				const key = ctx.mode === "tui" && getKeybindings().getKeys("app.interrupt")[0];
-				ctx.ui.notify(`/better is already running; ${key || "/better-cancel"} stops it.`, "error");
-				return;
-			}
-			let modelArgs: string[];
-			try {
-				const chatModel = ctx.model && `${ctx.model.provider}/${ctx.model.id}`;
-				modelArgs = helperModelArgs((pi.getSettings() as { better?: unknown }).better, chatModel, ctx.thinkingLevel);
-			} catch (error) {
-				return failed(ctx, "better", error);
-			}
-			// The helper reports the project by its real path (/private/tmp on macOS for /tmp). Resolved before the run
-			// is registered, so a deleted working folder fails here instead of leaving /better stuck "already running".
-			const projectDirs = [ctx.cwd, realpathSync(ctx.cwd)];
-			const run = new AbortController();
-			helperRun = run;
-			let widget: HelperProgress | undefined;
-			let stopListening: (() => void) | undefined;
-			if (ctx.mode === "tui") {
-				const startedAt = Date.now();
-				// Pi's two screens, which both track focus; the TUI interface widgets get doesn't expose it.
-				let tui: TuiMainScreen | TuiAltScreen | undefined;
-				ctx.ui.setWidget(WIDGET, (ui, theme) => {
-					tui = ui as TuiMainScreen | TuiAltScreen;
-					return (widget = new HelperProgress(ui, theme, projectDirs, startedAt));
-				});
-				// The first Esc Pi's input box passes on cancels /better; after that, Esc is Pi's again (stopping the agent,
-				// clearing a "!" line, and so on).
-				let swapped = false;
-				stopListening = ctx.ui.onTerminalInput((data): undefined => {
-					// Kitty terminals also report Esc's release, which Pi drops before the editor. A release, or a second Esc
-					// in the same chunk, arrives before the microtask restore below, so it must not swap again.
-					if (swapped || run.signal.aborted || isKeyRelease(data) || !getKeybindings().matches(data, "app.interrupt")) return;
-					const editor = tui?.getFocusedComponent() as { onEscape?: () => void } | null | undefined;
-					// Pi's editors have actionHandlers; a picker or dialog in focus keeps its own Esc.
-					if (!editor || !("actionHandlers" in editor)) return;
-					// The key still reaches the editor, which keeps Esc for itself when autocomplete or a vim mode needs it.
-					// Only the Esc it passes on to Pi goes to /better, and only for this key press.
-					swapped = true;
-					const piEscape = editor.onEscape;
-					const restore = () => {
-						if (swapped) editor.onEscape = piEscape;
-						swapped = false;
-					};
-					// Restoring right away lets a second Esc in the same chunk reach Pi.
-					editor.onEscape = () => {
-						restore();
-						run.abort();
-					};
-					queueMicrotask(restore);
-				});
-			}
-			const finished = (async () => {
-				try {
-					const reply = await askHelper(ctx.cwd, fork, modelArgs, buildHelperTask(helper(), prompt), run.signal, (event) => widget?.apply(event));
-					let improved: string;
-					try {
-						improved = parseMarkedPrompt(reply);
-					} catch (error) {
-						// Keep the reply, so the user can see what the helper said instead of the marked prompt.
-						pi.appendEntry("better", { prompt, reply });
-						const file = join(tmpdir(), `pi-better-reply-${Date.now()}.md`);
-						writeFileSync(file, reply);
-						throw new Error(`${(error as Error).message} The helper's whole reply is in ${file}`);
-					}
-					pi.appendEntry("better", { prompt, improved, reply });
-					handOver(pi, ctx, improved, reply);
-				} catch (error) {
-					if (run.signal.reason === SHUTDOWN) return;
-					if (error instanceof Cancelled) ctx.ui.notify("/better cancelled; nothing was sent", "info");
-					else failed(ctx, "better", error);
-				} finally {
-					helperRun = undefined;
-					stopListening?.();
-					if (run.signal.reason !== SHUTDOWN) ctx.ui.setWidget(WIDGET, undefined);
-				}
-			})();
-			// Print and JSON mode exit once the command returns, so only the TUI and RPC run in the background.
-			if (!ctx.hasUI) await finished;
-		},
+		handler: (args, ctx) => runBackgroundHelper("better", args, ctx),
+	});
+
+	pi.registerCommand("better-brief", {
+		description: "Verify a subagent/worker brief against the repo in the background (brief.md) and put the checked brief in your input box",
+		getArgumentCompletions: briefCompletions,
+		handler: (args, ctx) => runBackgroundHelper("better-brief", args, ctx),
 	});
 
 	pi.registerCommand("better-cancel", {

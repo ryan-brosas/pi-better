@@ -1,12 +1,18 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { registerHooks } from "node:module";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { test } from "node:test";
 
-const PI_PACKAGES = "/opt/homebrew/lib/node_modules/@earendil-works/pi-coding-agent/node_modules/@earendil-works";
+const PI_PACKAGES = [
+	process.env.PI_PACKAGES_DIR,
+	join(homedir(), ".bun/install/global/node_modules/@earendil-works"),
+	"/opt/homebrew/lib/node_modules/@earendil-works/pi-coding-agent/node_modules/@earendil-works",
+	"/usr/local/lib/node_modules/@earendil-works/pi-coding-agent/node_modules/@earendil-works",
+].find((dir): dir is string => Boolean(dir && existsSync(join(dir, "pi-tui/dist/index.js"))))!;
+
 registerHooks({
 	resolve: (specifier, context, next) =>
 		next(specifier.startsWith("@earendil-works/") ? pathToFileURL(`${PI_PACKAGES}/${specifier.slice(16)}/dist/index.js`).href : specifier, context),
@@ -61,6 +67,38 @@ test("a subagent brief marked /better is checked as a brief, not deepened, and t
 		const unmarked = { agent: "reviewer", task: "review the diff" };
 		await toolCall("subagent_launch", unmarked, context(dir, session));
 		assert.equal(unmarked.task, "review the diff");
+	}),
+);
+
+test("fabric_exec payloads marked /better are checked in place (object or JSON string) while unmarked payloads stay untouched", { timeout: 10_000 }, () =>
+	withFakeHelper(async ({ dir, session, gate }) => {
+		const toolCall = load();
+		writeFileSync(gate, "");
+
+		const objInput = {
+			code: "await agents.spawn({ name: 'w', task: π.brief })",
+			payloads: { brief: "/better add a name flag", keep: "plain payload" },
+		};
+		assert.equal(await toolCall("fabric_exec", objInput, context(dir, session)), undefined);
+		assert.equal(objInput.payloads.brief, "Add --name to run.sh and prove it with ./run.sh --name Ann.");
+		assert.equal(objInput.payloads.keep, "plain payload");
+
+		const jsonInput = {
+			code: "await agents.spawn({ name: 'w', task: π.brief })",
+			payloads: JSON.stringify({ brief: "/better add a name flag" }),
+		};
+		assert.equal(await toolCall("fabric_exec", jsonInput, context(dir, session)), undefined);
+		assert.deepEqual(JSON.parse(jsonInput.payloads), { brief: "Add --name to run.sh and prove it with ./run.sh --name Ann." });
+	}),
+);
+
+test("bash hc run commands with a /better-prefixed brief are checked and safely re-quoted", { timeout: 10_000 }, () =>
+	withFakeHelper(async ({ dir, session, gate }) => {
+		const toolCall = load();
+		writeFileSync(gate, "");
+		const input = { command: `hc run --bg --name w --cwd ${dir} builder "/better add a name flag"` };
+		assert.equal(await toolCall("bash", input, context(dir, session)), undefined);
+		assert.equal(input.command, `hc run --bg --name w --cwd ${dir} builder 'Add --name to run.sh and prove it with ./run.sh --name Ann.'`);
 	}),
 );
 

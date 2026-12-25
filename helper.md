@@ -4,6 +4,7 @@ First, without asking me anything, find and read the code, files, docs and logs 
 
 1. Gather the raw material. Don't rely on summaries in the conversation when the source is reachable, and screenshots count too.
    Keep every command quick; I'm waiting until you finish. Search the project and the paths the request names, not whole home, session-log or cache directories (`~/.pi/agent/sessions` alone can hold tens of gigabytes). Give any command that might be slow a `timeout` of 30 seconds or less, and when one times out, narrow it instead of retrying it.
+   When `fabric_exec` is active, batch read-only calls (`pi.read`, `pi.grep`, `pi.find`, `pi.ls`, `pi.bash`, `extensions.fovea_*`, `extensions.contour_review`, and read-only `hc ls`/`hc get`/`hc read`/`hc templates` or `herdr-app ls`/`status`) in one program; never invoke `pi.edit`, `pi.write`, `agents.spawn`/`create`/`enqueue`, `mesh.put`, `hc run`/`kill`/`rm`/`send`, or `herdr-app do`.
 2. Answer (1) to (4) in a few lines each, using concrete facts from what you found: file names, counts, real names of components, commands and tools that exist here.
 3. Rewrite the prompt so it asks for exactly that: the deeper version, not a bigger one. Keep my goal and voice, put the concrete facts in, and say what proves the result is right. Write it as my own request, ready to send as is.
 
