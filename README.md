@@ -2,7 +2,7 @@
 
 Put `/better` in front of a prompt and pi-better rewrites it into the version a top professional would ask for, with facts from your own code and files in it. The new prompt lands in your input box, so you read it before anything runs.
 
-Your agent can use it too when it hands work to another agent. With [pi-subagents](https://github.com/nicobailon/pi-subagents), it starts a subagent's task with `/better`, and the subagent gets a brief that was checked against your repo first.
+Your agent can use it too when it hands work to another agent. With [pi-subagents](https://github.com/nicobailon/pi-subagents), Pi Fabric `fabric_exec` `payloads`, or `hc run` commands, it starts a worker's brief with `/better`, and the worker gets a brief that was checked against your repo first (or run `/better-brief <brief>` directly).
 
 https://github.com/user-attachments/assets/3479699e-8ee3-4fd9-b850-d496f80f5a63
 
@@ -90,7 +90,7 @@ It listed every error path with its line number, said to cause each failure for 
 | Your context afterwards | holds the four answers, the research and the rewrite | unchanged | rewinds to where it was before you ran it; the rewrite stays in `/tree` |
 | Model | this chat's | this chat's, reusing its prompt cache, or one you set | this chat's |
 | The improved prompt | in a reply, for you to copy | in your input box | in your input box |
-| Your agent can use it on a subagent's brief | no | yes, with [pi-subagents](https://github.com/nicobailon/pi-subagents); the subagent starts with the checked brief | no |
+| Your agent can use it on a subagent's brief | no | yes, via `/better-brief`, [pi-subagents](https://github.com/nicobailon/pi-subagents), `fabric_exec` payloads, or `hc run` | no |
 
 Use `/better-boomerang` when you want to watch the agent research and write the prompt live, then have the chat rewind as if it never happened.
 
@@ -131,7 +131,7 @@ When it's done, the improved prompt is in your input box with this notice:
 The improved prompt is in your input box. Edit it, then press Enter to send.
 ```
 
-Anything you'd typed meanwhile stays in the box, below the prompt, and the notice says so. Nothing is sent until you press Enter. The helper can use `read` and your shell (`bash`, or `powershell` if you use it), plus `grep`, `find` and `ls` when your chat has them; pi-better refuses any other tool it calls, including edit and write. It stops after 20 minutes.
+Anything you'd typed meanwhile stays in the box, below the prompt, and the notice says so. Nothing is sent until you press Enter. Both `/better` and `/better-boomerang` enforce a read-only allowlist: `read`, `grep`, `find`, `ls`, `bash`/`powershell`, `fabric_exec` (default-deny read-only allowlists across Pi Fabric providers, MCP servers, `hc`, and `herdr-app`), `fovea_*`, `contour_review`, and web search/fetch; mutating tools, writes, spawns, and mutating Herdr commands are refused. `/better` stops after 20 minutes.
 
 ## Common tasks
 
@@ -141,6 +141,7 @@ Anything you'd typed meanwhile stays in the box, below the prompt, and the notic
 | Deepen the task you're working on now, including your feedback so far | `/better` with no prompt |
 | Stop the helper | Esc (press it again to stop the agent) |
 | Watch the rewrite happen in the chat | `/better-boomerang <prompt>` (or no prompt, for the task in progress) |
-| Have a subagent's brief checked against the repo before it starts, for anything the subagent can't see | with [pi-subagents](https://github.com/nicobailon/pi-subagents), tell your agent (in AGENTS.md or a skill) to start the subagent's task with `/better` ([how](docs/how-it-works.md#subagent-briefs)) |
+| Check a worker brief directly | `/better-brief <brief>` |
+| Have a subagent's brief checked against the repo before it starts, for anything the subagent can't see | prefix a [pi-subagents](https://github.com/nicobailon/pi-subagents) task, `fabric_exec` payload string, or `hc run` brief with `/better` ([how](docs/how-it-works.md#subagent-briefs)) |
 
 [How it works](docs/how-it-works.md) covers the helper process, the copy of your chat, print and RPC mode, the prompt cache, every error message and the limitations.

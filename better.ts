@@ -33,167 +33,450 @@ const HELPER_TOOLS = [
 ];
 const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 
-const FABRIC_MUTATING_CALLS: readonly { pattern: RegExp; label: string }[] = [
-	{ pattern: /\bpi\s*\.\s*(edit|write)\s*\(/, label: "pi.$1" },
-	{
-		pattern: /\bagents\s*\.\s*(spawn|run|create|ask|steer|stop|remove|delete|enqueue|schedule|unschedule|retryJob|cancelJob|cleanup)\s*\(/,
-		label: "agents.$1",
-	},
-	{ pattern: /\bmesh\s*\.\s*(put|set|delete|remove|publish|clear)\s*\(/, label: "mesh.$1" },
-	{ pattern: /\bstate\s*\.\s*(put|set|delete|remove|clear)\s*\(/, label: "state.$1" },
-];
+// Default-deny read-only allowlists grounded in live `tools.list()` across all 19 Pi Fabric providers.
+const FABRIC_READONLY_METHODS: Readonly<Record<string, ReadonlySet<string>>> = {
+	pi: new Set(["read", "grep", "find", "ls", "bash", "powershell"]),
+	extensions: new Set([
+		"fovea_sketch",
+		"fovea_focus",
+		"fovea_dwell",
+		"fovea_impact",
+		"contour_review",
+		"web_search",
+		"web_fetch",
+		"openai_websearch",
+		"tool_search",
+		"list_mcp_resources",
+		"list_mcp_resource_templates",
+		"read_mcp_resource",
+		"mcp__gdp_wired__check_change",
+		"mcp__gdp_wired__prove",
+		"mcp__gdp_wired__status",
+		"mcp__gdp_wired__suggest",
+		"mcp__gdp_wired__why_not",
+	]),
+	agents: new Set([
+		"wait",
+		"join",
+		"status",
+		"list",
+		"members",
+		"self",
+		"main",
+		"sessions",
+		"departed",
+		"definitions",
+		"peers",
+		"subscriptions",
+		"models",
+		"diff",
+		"actorStatus",
+		"actors",
+		"messages",
+		"export",
+		"log",
+		"jobs",
+		"job",
+		"schedules",
+	]),
+	mesh: new Set(["self", "scheduled", "grants", "read", "members", "get", "list"]),
+	state: new Set(["get", "history", "complexity", "verify", "checkGoal"]),
+	tasks: new Set(["list", "get", "wait", "read", "watch", "external"]),
+	sessions: new Set(["read", "status", "wait", "events", "list"]),
+	jev: new Set(["decisionProviders", "models", "status", "wait", "join"]),
+	programs: new Set(["list", "get"]),
+	schema: new Set(["status"]),
+	components: new Set(["list", "status", "graph", "describe", "plan"]),
+	decisions: new Set(["list", "wait"]),
+	compact: new Set(["status", "pressure"]),
+	memory: new Set(["recall", "expand", "outline", "sessions", "observations"]),
+	cache: new Set(["status"]),
+	thinking: new Set(["status"]),
+	native: new Set(["getModelsOfType", "getAvailableOfType", "getModelOfType", "classify", "load"]),
+	models: new Set(["getModelsOfType", "getAvailableOfType", "getModelOfType", "classify", "load"]),
+	prewalk: new Set(["status"]),
+	factory: new Set(["jobs", "job", "list", "status", "schedules"]),
+	tools: new Set(["providers", "catalog", "list", "search", "describe", "models"]),
+};
 
-const TOOLS_CALL_MUTATING_REF =
-	/\btools\s*\.\s*call\s*\([\s\S]{0,160}?\bref\s*:\s*['"`]((?:pi\.(?:edit|write)|agents\.(?:spawn|run|create|ask|steer|stop|remove|delete|enqueue|schedule|unschedule|retryJob|cancelJob|cleanup)|mesh\.(?:put|set|delete|remove|publish|clear)|state\.(?:put|set|delete|remove|clear)))['"`]/;
+const FABRIC_PROVIDERS = new Set([...Object.keys(FABRIC_READONLY_METHODS), "mcp"]);
+const MCP_META_READONLY = new Set(["$servers", "$search"]);
 
-const HC_MUTATING_SUBCOMMANDS = new Set(["run", "send", "kill", "rm", "label", "stop"]);
+const SOURCEBOT_READONLY = new Set([
+	"grep",
+	"glob",
+	"get_diff",
+	"list_commits",
+	"get_commit",
+	"get_blame",
+	"get_line_history",
+	"get_commit_pull_requests",
+	"get_pull_request",
+	"list_branches",
+	"list_repos",
+	"read_file",
+	"list_tree",
+	"find_symbol_definitions",
+	"find_symbol_references",
+	"list_skills",
+	"list_language_models",
+	"list_language_model_modes",
+	"ask_codebase",
+]);
+
+const MCP_READONLY_TOOLS: Readonly<Record<string, ReadonlySet<string>>> = {
+	openviking: new Set([
+		"list_users",
+		"list_groups",
+		"get_acl",
+		"privacy_tree",
+		"privacy_resolve",
+		"find_mcp_tools",
+		"find",
+		"search",
+		"rule_search",
+		"read",
+		"download",
+		"list",
+		"tree",
+		"list_watches",
+		"grep",
+		"glob",
+		"health",
+	]),
+	sourcebot: SOURCEBOT_READONLY,
+	"sb-direct": SOURCEBOT_READONLY,
+	sb_direct: SOURCEBOT_READONLY,
+	context7: new Set(["resolve-library-id", "resolve_library_id", "query-docs", "query_docs"]),
+	exa: new Set(["web_search_exa", "web_fetch_exa"]),
+	github: new Set([
+		"search_repositories",
+		"get_file_contents",
+		"list_commits",
+		"list_issues",
+		"search_code",
+		"search_issues",
+		"search_users",
+		"get_issue",
+		"get_pull_request",
+		"list_pull_requests",
+		"get_pull_request_files",
+		"get_pull_request_status",
+		"get_pull_request_comments",
+		"get_pull_request_reviews",
+	]),
+};
+
+// Default-deny read-only allowlists grounded in live `hc --help`, `hc {file,server,machine} --help`, and `herdr-app --help`.
+const HC_READONLY_FLAGS = new Set(["-h", "--help", "-V", "--version", "--skill", "--licenses"]);
+const HC_GLOBAL_BOOL_FLAGS = new Set(["--json"]);
+const HC_READONLY_SUBCOMMANDS = new Set(["ls", "get", "read", "wait", "templates", "events", "schema", "help"]);
+const HC_NESTED_READONLY: Readonly<Record<string, ReadonlySet<string>>> = {
+	file: new Set(["read", "help", "-h", "--help"]),
+	server: new Set(["status", "help", "-h", "--help"]),
+	machine: new Set(["ls", "help", "-h", "--help"]),
+};
+const HERDR_APP_READONLY = new Set(["ls", "status", "commands", "check", "help", "-h", "--help", "-V", "--version", "--skill"]);
+
+export function isReadOnlyFabricRef(ref: string): boolean {
+	const parts = ref.split(".");
+	if (parts.length === 2) {
+		const [provider, method] = parts;
+		if (provider === "mcp") return MCP_META_READONLY.has(method);
+		return Boolean(FABRIC_READONLY_METHODS[provider]?.has(method));
+	}
+	if (parts.length === 3) {
+		const [root, mid, leaf] = parts;
+		if (root === "mcp") return Boolean(MCP_READONLY_TOOLS[mid]?.has(leaf));
+		if (root === "tools" && mid === "models") return Boolean(FABRIC_READONLY_METHODS.models.has(leaf));
+	}
+	return false;
+}
+
+type JsTokenKind = "ident" | "string" | "template" | "punct" | "other";
+interface JsToken {
+	kind: JsTokenKind;
+	value: string;
+}
+
+const REGEX_PREV_KEYWORDS = new Set(["return", "typeof", "in", "of", "case", "throw", "new", "void", "delete", "await", "yield"]);
+const REGEX_PREV_PUNCTS = new Set(["(", "[", "{", ",", ";", ":", "=", "!", "?", "&", "|", "^", "+", "-", "*", "%", "<", ">", "~", "=>"]);
+
+function canStartRegex(prev: JsToken | undefined): boolean {
+	if (!prev) return true;
+	if (prev.kind === "ident") return REGEX_PREV_KEYWORDS.has(prev.value);
+	if (prev.kind === "punct") return REGEX_PREV_PUNCTS.has(prev.value);
+	return false;
+}
+
+function readJsString(code: string, start: number, quote: "'" | '"'): { value: string; next: number } {
+	let i = start + 1;
+	let value = "";
+	while (i < code.length) {
+		const ch = code[i];
+		if (ch === "\\") {
+			const esc = code[i + 1];
+			value += esc === "n" ? "\n" : esc === "t" ? "\t" : esc === "r" ? "\r" : (esc ?? "");
+			i += 2;
+			continue;
+		}
+		if (ch === quote) return { value, next: i + 1 };
+		value += ch;
+		i++;
+	}
+	return { value, next: i };
+}
+
+function readJsTemplateChunk(code: string, start: number): { value: string; next: number; hasExpr: boolean } {
+	let i = start;
+	let value = "";
+	while (i < code.length) {
+		const ch = code[i];
+		if (ch === "\\") {
+			const esc = code[i + 1];
+			value += esc === "n" ? "\n" : esc === "t" ? "\t" : esc === "r" ? "\r" : (esc ?? "");
+			i += 2;
+			continue;
+		}
+		if (ch === "$" && code[i + 1] === "{") return { value, next: i + 2, hasExpr: true };
+		if (ch === "`") return { value, next: i + 1, hasExpr: false };
+		value += ch;
+		i++;
+	}
+	return { value, next: i, hasExpr: false };
+}
+
+function readJsRegexEnd(code: string, start: number): number {
+	let i = start + 1;
+	let inClass = false;
+	while (i < code.length) {
+		const ch = code[i];
+		if (ch === "\\") {
+			i += 2;
+			continue;
+		}
+		if (ch === "[") inClass = true;
+		else if (ch === "]") inClass = false;
+		else if (ch === "/" && !inClass) {
+			i++;
+			while (i < code.length && /[a-z]/i.test(code[i])) i++;
+			return i;
+		}
+		if (ch === "\n") return i;
+		i++;
+	}
+	return i;
+}
+
+function tokenizeJs(code: string): { tokens: JsToken[]; strings: string[]; stripped: string } {
+	const tokens: JsToken[] = [];
+	const strings: string[] = [];
+	let stripped = "";
+	const templateDepths: number[] = [];
+	let i = 0;
+	const n = code.length;
+
+	while (i < n) {
+		const ch = code[i];
+		const next = code[i + 1];
+
+		if (/\s/.test(ch)) {
+			stripped += ch;
+			i++;
+			continue;
+		}
+		if (ch === "/" && next === "/") {
+			i += 2;
+			while (i < n && code[i] !== "\n") i++;
+			continue;
+		}
+		if (ch === "/" && next === "*") {
+			i += 2;
+			while (i < n && !(code[i] === "*" && code[i + 1] === "/")) i++;
+			i += 2;
+			stripped += " ";
+			continue;
+		}
+		if (ch === "/" && canStartRegex(tokens.at(-1))) {
+			i = readJsRegexEnd(code, i);
+			tokens.push({ kind: "other", value: "/regex/" });
+			stripped += " /regex/ ";
+			continue;
+		}
+		if (ch === "'" || ch === '"') {
+			const res = readJsString(code, i, ch);
+			strings.push(res.value);
+			tokens.push({ kind: "string", value: res.value });
+			stripped += '""';
+			i = res.next;
+			continue;
+		}
+		if (ch === "`") {
+			const chunk = readJsTemplateChunk(code, i + 1);
+			if (chunk.value) strings.push(chunk.value);
+			if (chunk.hasExpr) {
+				templateDepths.push(1);
+				tokens.push({ kind: "template", value: chunk.value });
+				tokens.push({ kind: "punct", value: "(" });
+				stripped += " ( ";
+			} else {
+				tokens.push({ kind: "string", value: chunk.value });
+				stripped += '""';
+			}
+			i = chunk.next;
+			continue;
+		}
+		if (templateDepths.length > 0 && (ch === "{" || ch === "}")) {
+			if (ch === "{") {
+				templateDepths[templateDepths.length - 1]++;
+				tokens.push({ kind: "punct", value: "{" });
+				stripped += "{";
+				i++;
+				continue;
+			}
+			templateDepths[templateDepths.length - 1]--;
+			if (templateDepths[templateDepths.length - 1] === 0) {
+				templateDepths.pop();
+				tokens.push({ kind: "punct", value: ")" });
+				stripped += " ) ";
+				const chunk = readJsTemplateChunk(code, i + 1);
+				if (chunk.value) strings.push(chunk.value);
+				if (chunk.hasExpr) {
+					templateDepths.push(1);
+					tokens.push({ kind: "template", value: chunk.value });
+					tokens.push({ kind: "punct", value: "(" });
+					stripped += " ( ";
+				}
+				i = chunk.next;
+				continue;
+			}
+		}
+		if (/[\p{ID_Start}$_]/u.test(ch)) {
+			let end = i + 1;
+			while (end < n && /[\p{ID_Continue}$_]/u.test(code[end])) end++;
+			const ident = code.slice(i, end);
+			tokens.push({ kind: "ident", value: ident });
+			stripped += ident;
+			i = end;
+			continue;
+		}
+		if (ch === "?" && next === "." && !/\d/.test(code[i + 2] ?? "")) {
+			tokens.push({ kind: "punct", value: "?." });
+			stripped += "?.";
+			i += 2;
+			continue;
+		}
+		if (ch === "=" && next === ">") {
+			tokens.push({ kind: "punct", value: "=>" });
+			stripped += "=>";
+			i += 2;
+			continue;
+		}
+		tokens.push({ kind: "punct", value: ch });
+		stripped += ch;
+		i++;
+	}
+
+	return { tokens, strings, stripped };
+}
 
 /**
  * Strips comments and string literal contents from JS/TS source while keeping template literal `${...}` expressions
  * intact, so static checks catch real API calls without false-positiving on grep/search strings.
  */
 export function stripJsStringsAndComments(code: string): string {
-	let out = "";
-	let i = 0;
-	const n = code.length;
-	const templateDepths: number[] = [];
-
-	while (i < n) {
-		const ch = code[i];
-		const next = code[i + 1];
-
-		if (ch === "/" && next === "/") {
-			i += 2;
-			while (i < n && code[i] !== "\n") i++;
-			continue;
-		}
-		if (ch === "/" && next === "*") {
-			i += 2;
-			while (i < n && !(code[i] === "*" && code[i + 1] === "/")) i++;
-			i += 2;
-			out += " ";
-			continue;
-		}
-		if (ch === "'" || ch === '"') {
-			const quote = ch;
-			i++;
-			while (i < n) {
-				if (code[i] === "\\") {
-					i += 2;
-					continue;
-				}
-				if (code[i] === quote) {
-					i++;
-					break;
-				}
-				i++;
-			}
-			out += '""';
-			continue;
-		}
-		if (ch === "`") {
-			i++;
-			out += " ";
-			while (i < n) {
-				if (code[i] === "\\") {
-					i += 2;
-					continue;
-				}
-				if (code[i] === "$" && code[i + 1] === "{") {
-					i += 2;
-					templateDepths.push(1);
-					out += " ( ";
-					break;
-				}
-				if (code[i] === "`") {
-					i++;
-					break;
-				}
-				i++;
-			}
-			continue;
-		}
-		if (templateDepths.length > 0) {
-			if (ch === "{") {
-				templateDepths[templateDepths.length - 1]++;
-			} else if (ch === "}") {
-				templateDepths[templateDepths.length - 1]--;
-				if (templateDepths[templateDepths.length - 1] === 0) {
-					templateDepths.pop();
-					i++;
-					out += " ) ";
-					// Resume scanning the enclosing template literal until next `${` or closing backtick.
-					while (i < n) {
-						if (code[i] === "\\") {
-							i += 2;
-							continue;
-						}
-						if (code[i] === "$" && code[i + 1] === "{") {
-							i += 2;
-							templateDepths.push(1);
-							out += " ( ";
-							break;
-						}
-						if (code[i] === "`") {
-							i++;
-							break;
-						}
-						i++;
-					}
-					continue;
-				}
-			}
-		}
-		out += ch;
-		i++;
-	}
-	return out;
+	return tokenizeJs(code).stripped;
 }
 
-function extractStringLiterals(code: string): string[] {
-	const strings: string[] = [];
-	let i = 0;
-	const n = code.length;
-	while (i < n) {
-		const ch = code[i];
-		const next = code[i + 1];
-		if (ch === "/" && next === "/") {
-			i += 2;
-			while (i < n && code[i] !== "\n") i++;
-			continue;
+function findMatchingClose(tokens: readonly JsToken[], openIdx: number, openChar: string, closeChar: string): number {
+	let depth = 0;
+	for (let i = openIdx; i < tokens.length; i++) {
+		if (tokens[i].kind === "punct" && tokens[i].value === openChar) depth++;
+		else if (tokens[i].kind === "punct" && tokens[i].value === closeChar) {
+			depth--;
+			if (depth === 0) return i;
 		}
-		if (ch === "/" && next === "*") {
-			i += 2;
-			while (i < n && !(code[i] === "*" && code[i + 1] === "/")) i++;
-			i += 2;
-			continue;
-		}
-		if (ch === "'" || ch === '"' || ch === "`") {
-			const quote = ch;
-			i++;
-			let buf = "";
-			while (i < n) {
-				if (code[i] === "\\") {
-					const esc = code[i + 1];
-					if (esc === "n") buf += "\n";
-					else if (esc === "t") buf += "\t";
-					else if (esc !== undefined) buf += esc;
-					i += 2;
-					continue;
-				}
-				if (code[i] === quote) {
-					i++;
-					break;
-				}
-				buf += code[i];
-				i++;
-			}
-			strings.push(buf);
-			continue;
-		}
-		i++;
 	}
-	return strings;
+	return -1;
+}
+
+function readMemberStep(tokens: readonly JsToken[], idx: number): { name?: string; dynamic?: boolean; next: number } | undefined {
+	const tok = tokens[idx];
+	if (!tok || tok.kind !== "punct") return undefined;
+	if (tok.value === "." || tok.value === "?.") {
+		const member = tokens[idx + 1];
+		if (member?.kind === "ident") return { name: member.value, next: idx + 2 };
+		if (tok.value === "?." && member?.kind === "punct" && member.value === "[") {
+			const close = findMatchingClose(tokens, idx + 1, "[", "]");
+			if (close < 0) return { dynamic: true, next: tokens.length };
+			if (close === idx + 3 && tokens[idx + 2].kind === "string") return { name: tokens[idx + 2].value, next: close + 1 };
+			return { dynamic: true, next: close + 1 };
+		}
+		return undefined;
+	}
+	if (tok.value === "[") {
+		const close = findMatchingClose(tokens, idx, "[", "]");
+		if (close < 0) return { dynamic: true, next: tokens.length };
+		if (close === idx + 2 && tokens[idx + 1].kind === "string") return { name: tokens[idx + 1].value, next: close + 1 };
+		return { dynamic: true, next: close + 1 };
+	}
+	return undefined;
+}
+
+function inspectToolsCallArgs(argTokens: readonly JsToken[]): { ref?: string; dynamic?: boolean } {
+	if (argTokens.length === 0) return { dynamic: true };
+	if (argTokens[0].kind !== "punct" || argTokens[0].value !== "{") return { dynamic: true };
+	const close = findMatchingClose(argTokens, 0, "{", "}");
+	if (close < 0) return { dynamic: true };
+
+	let depth = 0;
+	for (let i = 1; i < close; i++) {
+		const t = argTokens[i];
+		if (t.kind === "punct" && (t.value === "{" || t.value === "[" || t.value === "(")) {
+			depth++;
+			continue;
+		}
+		if (t.kind === "punct" && (t.value === "}" || t.value === "]" || t.value === ")")) {
+			depth--;
+			continue;
+		}
+		if (depth !== 0) continue;
+		const isRefKey = (t.kind === "ident" || t.kind === "string") && t.value === "ref";
+		const prev = argTokens[i - 1];
+		const atPropStart = i === 1 || (prev.kind === "punct" && prev.value === ",");
+		if (!isRefKey || !atPropStart) continue;
+
+		const colon = argTokens[i + 1];
+		if (colon?.kind !== "punct" || colon.value !== ":") return { dynamic: true }; // shorthand `{ ref }` is dynamic
+		const val = argTokens[i + 2];
+		const afterVal = argTokens[i + 3];
+		const endsCleanly = !afterVal || (afterVal.kind === "punct" && (afterVal.value === "," || afterVal.value === "}"));
+		if (val?.kind === "string" && endsCleanly) return { ref: val.value };
+		return { dynamic: true };
+	}
+	return { dynamic: true };
+}
+
+function extractInlineShellArgs(argTokens: readonly JsToken[]): { literals: string[]; hasDynamic: boolean } {
+	const literals: string[] = [];
+	if (argTokens.length === 0) return { literals, hasDynamic: false };
+	if (argTokens.length === 1 && argTokens[0].kind === "string") {
+		literals.push(argTokens[0].value);
+		return { literals, hasDynamic: false };
+	}
+	let hasDynamic = false;
+	for (let i = 0; i < argTokens.length; i++) {
+		const t = argTokens[i];
+		if (t.kind === "string") literals.push(t.value);
+		else if (t.kind === "template") hasDynamic = true;
+		else if (t.kind === "ident") {
+			const next = argTokens[i + 1];
+			const isKey = next?.kind === "punct" && next.value === ":";
+			const isLiteralWord = t.value === "true" || t.value === "false" || t.value === "null" || t.value === "undefined";
+			if (!isKey && !isLiteralWord) hasDynamic = true;
+		}
+	}
+	return { literals, hasDynamic };
 }
 
 function splitShellSegments(command: string): string[] {
@@ -281,44 +564,89 @@ function tokenizeSegment(segment: string): string[] {
 	return tokens;
 }
 
-/** Returns the blocked mutating command label (e.g. "hc run", "herdr-app do") when invoked in command position. */
+function parseShellInvocation(segment: string): { bin: string; args: string[] } | undefined {
+	const tokens = tokenizeSegment(segment);
+	let idx = 0;
+	while (idx < tokens.length) {
+		const tok = tokens[idx];
+		if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tok)) {
+			idx++;
+			continue;
+		}
+		if (tok === "env") {
+			idx++;
+			while (idx < tokens.length && (tokens[idx].startsWith("-") || /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[idx]))) {
+				idx += (tokens[idx] === "-u" || tokens[idx] === "-C") && idx + 1 < tokens.length ? 2 : 1;
+			}
+			continue;
+		}
+		if (tok === "timeout") {
+			idx++;
+			while (idx < tokens.length && tokens[idx].startsWith("-")) {
+				idx += (tokens[idx] === "-k" || tokens[idx] === "-s") && idx + 1 < tokens.length ? 2 : 1;
+			}
+			if (idx < tokens.length) idx++; // duration
+			continue;
+		}
+		if (tok === "nohup" || tok === "command" || tok === "exec") {
+			idx++;
+			continue;
+		}
+		break;
+	}
+	const rawBin = tokens[idx];
+	if (!rawBin) return undefined;
+	const bin = rawBin.split("/").pop() ?? rawBin;
+	return { bin, args: tokens.slice(idx + 1) };
+}
+
+function checkHcInvocation(args: readonly string[]): string | undefined {
+	let idx = 0;
+	while (idx < args.length && HC_GLOBAL_BOOL_FLAGS.has(args[idx])) idx++;
+	const sub = args[idx];
+	if (!sub) return "hc";
+	if (HC_READONLY_FLAGS.has(sub) || HC_READONLY_SUBCOMMANDS.has(sub)) return undefined;
+	const rest = args.slice(idx + 1);
+	if (rest.length === 1 && (rest[0] === "-h" || rest[0] === "--help")) return undefined;
+
+	const nestedAllowed = HC_NESTED_READONLY[sub];
+	if (nestedAllowed) {
+		let nestedIdx = 0;
+		while (nestedIdx < rest.length && HC_GLOBAL_BOOL_FLAGS.has(rest[nestedIdx])) nestedIdx++;
+		const nested = rest[nestedIdx];
+		if (!nested) return `hc ${sub}`;
+		if (nestedAllowed.has(nested)) return undefined;
+		if (rest.length === nestedIdx + 2 && (rest[nestedIdx + 1] === "-h" || rest[nestedIdx + 1] === "--help")) return undefined;
+		return `hc ${sub} ${nested}`;
+	}
+	return `hc ${sub}`;
+}
+
+function checkHerdrAppInvocation(args: readonly string[]): string | undefined {
+	const sub = args[0];
+	if (!sub) return "herdr-app";
+	if (HERDR_APP_READONLY.has(sub)) return undefined;
+	return `herdr-app ${sub}`;
+}
+
+/** Returns the blocked command label (e.g. "hc run", "hc file write", "herdr-app do") when invoked in command position. */
 export function shellMutatingCommand(command: string): string | undefined {
 	for (const segment of splitShellSegments(command)) {
-		const tokens = tokenizeSegment(segment);
-		let idx = 0;
-		while (idx < tokens.length) {
-			const tok = tokens[idx];
-			if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tok)) {
-				idx++;
-				continue;
+		const inv = parseShellInvocation(segment);
+		if (!inv) continue;
+		if (inv.bin === "hc") {
+			const blocked = checkHcInvocation(inv.args);
+			if (blocked) return blocked;
+		} else if (inv.bin === "herdr-app") {
+			const blocked = checkHerdrAppInvocation(inv.args);
+			if (blocked) return blocked;
+		} else if (inv.bin === "sh" || inv.bin === "bash" || inv.bin === "zsh" || inv.bin === "dash") {
+			const cIdx = inv.args.findIndex((arg) => /^-[a-zA-Z]*c$/.test(arg));
+			if (cIdx >= 0 && inv.args[cIdx + 1]) {
+				const nested = shellMutatingCommand(inv.args[cIdx + 1]);
+				if (nested) return nested;
 			}
-			if (tok === "env") {
-				idx++;
-				while (idx < tokens.length && (tokens[idx].startsWith("-") || /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[idx]))) {
-					if ((tokens[idx] === "-u" || tokens[idx] === "-C") && idx + 1 < tokens.length) idx += 2;
-					else idx++;
-				}
-				continue;
-			}
-			if (tok === "timeout") {
-				idx++;
-				while (idx < tokens.length && tokens[idx].startsWith("-")) {
-					if ((tokens[idx] === "-k" || tokens[idx] === "-s") && idx + 1 < tokens.length) idx += 2;
-					else idx++;
-				}
-				if (idx < tokens.length) idx++; // duration
-				continue;
-			}
-			if (tok === "nohup" || tok === "command" || tok === "exec") {
-				idx++;
-				continue;
-			}
-			break;
 		}
-		const bin = tokens[idx];
-		const sub = tokens[idx + 1];
-		if (bin === "hc" && sub && HC_MUTATING_SUBCOMMANDS.has(sub)) return `hc ${sub}`;
-		if (bin === "herdr-app" && sub === "do") return "herdr-app do";
 	}
 	return undefined;
 }
@@ -338,25 +666,95 @@ export function parseFabricPayloads(raw: unknown): { map: Record<string, string>
 	return undefined;
 }
 
-/** Returns a refusal reason if a fabric_exec call attempts a write, worker spawn, or mutating Herdr command. */
+/** Returns a refusal reason if a fabric_exec call attempts any non-read-only Fabric, MCP, or Herdr command. */
 export function fabricExecWriteBlock(code: string, payloads?: unknown): string | undefined {
-	const stripped = stripJsStringsAndComments(code);
-	for (const { pattern, label } of FABRIC_MUTATING_CALLS) {
-		const match = stripped.match(pattern);
-		if (match) {
-			const name = label.replace("$1", match[1] ?? "");
-			return `/better's helper only reads and rewrites, so ${name} inside fabric_exec is off.`;
+	const { tokens, strings } = tokenizeJs(code);
+	let scanAllShellStrings = false;
+	const directShellStrings: string[] = [];
+
+	for (let i = 0; i < tokens.length; i++) {
+		const tok = tokens[i];
+		if (tok.kind !== "ident") continue;
+
+		const prev = tokens[i - 1];
+		if (prev?.kind === "punct" && (prev.value === "." || prev.value === "?.")) continue;
+
+		let cur = i;
+		let root = tok.value;
+		if (root === "globalThis" || root === "fabric") {
+			const step = readMemberStep(tokens, cur + 1);
+			if (!step?.name || !FABRIC_PROVIDERS.has(step.name)) continue;
+			root = step.name;
+			cur = step.next - 1;
+		} else if (!FABRIC_PROVIDERS.has(root)) {
+			continue;
+		}
+
+		const parts = [root];
+		let cursor = cur + 1;
+		let dynamicMember = false;
+		while (parts.length < 3) {
+			const step = readMemberStep(tokens, cursor);
+			if (!step) break;
+			if (step.dynamic || !step.name) {
+				dynamicMember = true;
+				cursor = step.next;
+				break;
+			}
+			parts.push(step.name);
+			cursor = step.next;
+			if (parts.length === 2 && root !== "mcp" && !(root === "tools" && parts[1] === "models")) break;
+		}
+
+		let callIdx = cursor;
+		const indirect = readMemberStep(tokens, callIdx);
+		if (indirect?.name && (indirect.name === "bind" || indirect.name === "call" || indirect.name === "apply")) {
+			callIdx = indirect.next;
+		}
+		if (tokens[callIdx]?.kind === "punct" && tokens[callIdx].value === "?.") callIdx++;
+		if (tokens[callIdx]?.kind !== "punct" || tokens[callIdx].value !== "(") continue;
+
+		if (dynamicMember) {
+			return `/better's helper only reads and rewrites, so dynamic ${parts.join(".")}[...] inside fabric_exec is off.`;
+		}
+
+		const closeIdx = findMatchingClose(tokens, callIdx, "(", ")");
+		const argTokens = closeIdx > callIdx ? tokens.slice(callIdx + 1, closeIdx) : [];
+
+		if (parts.length === 2 && parts[0] === "tools" && parts[1] === "call") {
+			const inspected = inspectToolsCallArgs(argTokens);
+			if (inspected.dynamic || !inspected.ref) {
+				return `/better's helper only reads and rewrites, so tools.call with a dynamic ref inside fabric_exec is off.`;
+			}
+			if (!isReadOnlyFabricRef(inspected.ref)) {
+				return `/better's helper only reads and rewrites, so tools.call(${inspected.ref}) inside fabric_exec is off.`;
+			}
+			if (inspected.ref === "pi.bash" || inspected.ref === "pi.powershell") {
+				const shellArgs = extractInlineShellArgs(argTokens);
+				directShellStrings.push(...shellArgs.literals);
+				if (shellArgs.hasDynamic) scanAllShellStrings = true;
+			}
+			continue;
+		}
+
+		if (parts.length === 1) continue;
+		const ref = parts.join(".");
+		if (!isReadOnlyFabricRef(ref)) {
+			return `/better's helper only reads and rewrites, so ${ref} inside fabric_exec is off.`;
+		}
+		if (ref === "pi.bash" || ref === "pi.powershell") {
+			const shellArgs = extractInlineShellArgs(argTokens);
+			directShellStrings.push(...shellArgs.literals);
+			if (shellArgs.hasDynamic) scanAllShellStrings = true;
 		}
 	}
-	const dyn = code.match(TOOLS_CALL_MUTATING_REF);
-	if (dyn) {
-		return `/better's helper only reads and rewrites, so tools.call(${dyn[1]}) inside fabric_exec is off.`;
+
+	const shellCandidates = scanAllShellStrings ? strings : directShellStrings;
+	for (const literal of shellCandidates) {
+		const blocked = shellMutatingCommand(literal);
+		if (blocked) return `/better's helper only reads and rewrites, so ${blocked} inside fabric_exec is off.`;
 	}
-	if (/\bpi\s*\.\s*(bash|powershell)\s*\(/.test(stripped)) {
-		for (const literal of extractStringLiterals(code)) {
-			const blocked = shellMutatingCommand(literal);
-			if (blocked) return `/better's helper only reads and rewrites, so ${blocked} inside fabric_exec is off.`;
-		}
+	if (scanAllShellStrings) {
 		const parsedPayloads = parseFabricPayloads(payloads);
 		if (parsedPayloads) {
 			for (const value of Object.values(parsedPayloads.map)) {
@@ -432,10 +830,10 @@ export interface HcRunBriefMatch {
 	cwd?: string;
 }
 
-/** Finds a quoted `/better ...` brief argument in a single `hc run ...` shell command. */
+/** Finds a quoted `/better ...` brief argument in a single `hc [global flags] run ...` shell command. */
 export function extractHcRunBrief(command: string): HcRunBriefMatch | undefined {
 	if (shellMutatingCommand(command) !== "hc run") return undefined;
-	const cwdMatch = command.match(/--cwd\s+(?:'([^']+)'|"([^"]+)"|(\S+))/);
+	const cwdMatch = command.match(/--cwd(?:\s+|=)(?:'([^']+)'|"([^"]+)"|(\S+))/);
 	const cwd = cwdMatch?.[1] ?? cwdMatch?.[2] ?? cwdMatch?.[3];
 	const quotedRe = /(['"])((?:\\[\s\S]|(?!\1)[\s\S])*)\1/g;
 	let last: HcRunBriefMatch | undefined;

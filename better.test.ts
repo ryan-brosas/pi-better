@@ -8,6 +8,7 @@ import {
 	helperExitError,
 	helperModelArgs,
 	helperToolBlock,
+	isReadOnlyFabricRef,
 	parseMarkedPrompt,
 	replaceHcRunBrief,
 	shellMutatingCommand,
@@ -78,58 +79,311 @@ test("the helper may only call read-only tools, including fabric_exec, fovea, co
 	}
 	assert.match(helperToolBlock("edit", ["read", "bash", "edit", "write"])!.reason, /edit is off\. Use read, bash\.$/);
 	assert.equal(helperToolBlock("subagent", ["read", "bash"])?.block, true);
+	assert.equal(helperToolBlock("openai_image", ["read", "fabric_exec"])?.block, true);
 });
 
-test("fabric_exec guard allows read-only calls and string mentions, and blocks writes, spawns, and mutating hc commands", () => {
-	// Allowed read-only fabric_exec programs (including mentioning blocked names in grep/comments/strings)
+test("isReadOnlyFabricRef default-denies mutating or unknown refs across all 19 Fabric providers and MCP", () => {
+	const allowed = [
+		"pi.read",
+		"pi.grep",
+		"pi.find",
+		"pi.ls",
+		"pi.bash",
+		"extensions.fovea_focus",
+		"extensions.contour_review",
+		"extensions.web_search",
+		"extensions.mcp__gdp_wired__prove",
+		"agents.list",
+		"agents.peers",
+		"agents.status",
+		"agents.jobs",
+		"mesh.get",
+		"mesh.list",
+		"state.get",
+		"state.history",
+		"tasks.list",
+		"tasks.read",
+		"sessions.list",
+		"sessions.read",
+		"jev.status",
+		"jev.models",
+		"programs.list",
+		"programs.get",
+		"schema.status",
+		"components.list",
+		"components.plan",
+		"decisions.list",
+		"compact.status",
+		"memory.recall",
+		"memory.observations",
+		"cache.status",
+		"thinking.status",
+		"native.getAvailableOfType",
+		"models.classify",
+		"tools.models.getAvailableOfType",
+		"prewalk.status",
+		"tools.list",
+		"tools.providers",
+		"mcp.$servers",
+		"mcp.$search",
+		"mcp.openviking.find",
+		"mcp.sourcebot.grep",
+		"mcp.sb-direct.get_blame",
+		"mcp.context7.query-docs",
+		"mcp.exa.web_search_exa",
+		"mcp.github.get_file_contents",
+	];
+	for (const ref of allowed) {
+		assert.equal(isReadOnlyFabricRef(ref), true, `expected ${ref} to be allowed`);
+	}
+
+	const denied = [
+		"pi.edit",
+		"pi.write",
+		"extensions.openai_image",
+		"extensions.codemode",
+		"extensions.unknown_ext",
+		"agents.spawn",
+		"agents.run",
+		"agents.create",
+		"agents.handoff",
+		"agents.merge",
+		"agents.tell",
+		"agents.steer",
+		"agents.enqueue",
+		"agents.schedule",
+		"agents.setModel",
+		"agents.observe",
+		"mesh.put",
+		"mesh.publish",
+		"mesh.grant",
+		"mesh.revoke",
+		"state.transition",
+		"state.goal",
+		"tasks.stop",
+		"tasks.adopt",
+		"tasks.observe",
+		"sessions.open",
+		"sessions.write",
+		"sessions.closeInput",
+		"sessions.stop",
+		"jev.run",
+		"jev.spawn",
+		"jev.stop",
+		"jev.advise",
+		"jev.decide",
+		"jev.evaluate",
+		"programs.save",
+		"programs.run",
+		"schema.hypothesize",
+		"schema.verify",
+		"schema.commit",
+		"schema.abort",
+		"components.apply",
+		"components.reconcile",
+		"components.reload",
+		"decisions.raise",
+		"decisions.answer",
+		"compact.fold",
+		"compact.request",
+		"memory.observe",
+		"cache.hold",
+		"cache.lease",
+		"thinking.set",
+		"thinking.reset",
+		"native.generateImages",
+		"native.store",
+		"models.generateImages",
+		"tools.models.generateImages",
+		"mcp.$call",
+		"mcp.$register",
+		"mcp.$reload",
+		"mcp.github.push_files",
+		"mcp.github.create_pull_request",
+		"mcp.openviking.write",
+		"mcp.openviking.remember",
+		"mcp.openviking.invoke_mcp_tool",
+		"mcp.sourcebot.create_skill",
+		"mcp.sb-direct.update_skill",
+		"mcp.unknown_server.anything",
+		"unknown.method",
+	];
+	for (const ref of denied) {
+		assert.equal(isReadOnlyFabricRef(ref), false, `expected ${ref} to be denied`);
+	}
+});
+
+test("fabric_exec guard allows read-only calls, regexes, and string mentions, and default-denies mutating Fabric/MCP/tools.call/hc calls", () => {
+	// Allowed read-only fabric_exec program (mentions mutators in comments/grep/strings, uses regex with quotes, calls pi.grep + pi.bash)
 	assert.equal(
 		fabricExecWriteBlock(`
-			// Check where pi.edit and agents.spawn are used
+			// Check where pi.edit, state.transition, and hc run are used
+			const re = /['"]hc run['"]/;
 			const a = await pi.read("/home/utopia/.pi/agent/fabric.json");
-			const b = await pi.grep("pi.edit", "src");
-			const c = await pi.bash({ cmd: "rg 'hc run' agent/ && hc ls --all && herdr-app ls" });
+			const b = await pi.grep("hc run", "src");
+			const c = await pi.bash({ cmd: "rg 'hc run' agent/ && hc --json ls --all && hc file read README.md && hc server status && hc machine ls && herdr-app status", timeout: 10 });
 			const d = await extensions.fovea_focus({ symbol: "HerdrCoreTransport" });
-			return { a, b, c, d };
+			const e = await state.get();
+			const f = await memory.recall({ query: "pi-better" });
+			const g = await mcp.context7["query-docs"]({ libraryId: "/x", query: "y" });
+			const h = await tools.call({ args: { limit: 5 }, ref: "tasks.list" });
+			const obj = { state: { transition: () => 1 } };
+			obj.state.transition();
+			return { a, b, c, d, e, f, g, h, ok: re.test(b) };
 		`),
 		undefined,
 	);
 
-	// Blocked direct mutating Fabric APIs
-	assert.match(fabricExecWriteBlock(`await pi.edit({ path: "a.ts", old: "x", new: "y" })`)!, /pi\.edit/);
-	assert.match(fabricExecWriteBlock(`await pi.write({ path: "a.ts", text: "hi" })`)!, /pi\.write/);
-	assert.match(fabricExecWriteBlock(`await agents.spawn({ name: "w", task: "do x" })`)!, /agents\.spawn/);
-	assert.match(fabricExecWriteBlock(`await agents.create({ name: "a", instructions: "hi" })`)!, /agents\.create/);
-	assert.match(fabricExecWriteBlock(`await agents.enqueue({ prompt: "hi" })`)!, /agents\.enqueue/);
-	assert.match(fabricExecWriteBlock(`await mesh.put({ key: "k", value: 1 })`)!, /mesh\.put/);
-	assert.match(fabricExecWriteBlock("const x = `${await pi.write({ path: 'a', text: 'b' })}`;")!, /pi\.write/);
+	// Blocked direct, bracket, optional-chained, and bound calls across all mutating Fabric & MCP providers
+	const blockedSnippets: [string, RegExp][] = [
+		[`await pi.edit({ path: "a.ts", old: "x", new: "y" })`, /pi\.edit/],
+		[`await pi["write"]({ path: "a.ts", text: "hi" })`, /pi\.write/],
+		[`await pi?.write?.({ path: "a.ts", text: "hi" })`, /pi\.write/],
+		[`pi.write.bind(pi)({ path: "a.ts", text: "hi" })`, /pi\.write/],
+		[`await globalThis.pi.edit({ path: "a.ts", old: "x", new: "y" })`, /pi\.edit/],
+		[`const op = "write"; await pi[op]({ path: "a.ts", text: "hi" })`, /dynamic pi/],
+		[`await agents.spawn({ name: "w", task: "do x" })`, /agents\.spawn/],
+		[`await agents.handoff({ target: "x" })`, /agents\.handoff/],
+		[`await mesh.grant({ topic: "x" })`, /mesh\.grant/],
+		[`await state.transition({ event: "x" })`, /state\.transition/],
+		[`await state.goal({ name: "x" })`, /state\.goal/],
+		[`await tasks.stop({ id: "t1" })`, /tasks\.stop/],
+		[`await sessions.open({ cmd: "bash" })`, /sessions\.open/],
+		[`await sessions.write({ id: "s1", data: "hi" })`, /sessions\.write/],
+		[`await jev.run({ code: "1" })`, /jev\.run/],
+		[`await jev.spawn({ code: "1" })`, /jev\.spawn/],
+		[`await programs.run({ id: "p1" })`, /programs\.run/],
+		[`await programs.save({ name: "p1", code: "1" })`, /programs\.save/],
+		[`await schema.commit({})`, /schema\.commit/],
+		[`await components.apply({})`, /components\.apply/],
+		[`await decisions.raise({})`, /decisions\.raise/],
+		[`await compact.fold({})`, /compact\.fold/],
+		[`await memory.observe({ text: "x" })`, /memory\.observe/],
+		[`await cache.hold({})`, /cache\.hold/],
+		[`await thinking.set({ level: "high" })`, /thinking\.set/],
+		[`await native.generateImages({})`, /native\.generateImages/],
+		[`await models.generateImages({})`, /models\.generateImages/],
+		[`await tools.models.generateImages({})`, /tools\.models\.generateImages/],
+		[`await extensions.openai_image({ prompt: "cat" })`, /extensions\.openai_image/],
+		[`await extensions.codemode({ code: "1" })`, /extensions\.codemode/],
+		[`await mcp.$call({ server: "github", tool: "push_files" })`, /mcp\.\$call/],
+		[`await mcp.github.push_files({})`, /mcp\.github\.push_files/],
+		[`await mcp.openviking.write({})`, /mcp\.openviking\.write/],
+		[`await mcp["sb-direct"].create_skill({})`, /mcp\.sb-direct\.create_skill/],
+		["const x = `${await pi.write({ path: 'a', text: 'b' })}`;", /pi\.write/],
+	];
+	for (const [code, re] of blockedSnippets) {
+		assert.match(fabricExecWriteBlock(code) ?? "", re, `expected block for: ${code}`);
+	}
 
-	// Blocked computed tools.call to mutating ref
-	assert.match(fabricExecWriteBlock(`await tools.call({ ref: "agents.spawn", args: {} })`)!, /tools\.call\(agents\.spawn\)/);
-	assert.equal(fabricExecWriteBlock(`await tools.call({ ref: "tasks.list", args: {} })`), undefined);
+	// tools.call: long args before ref, mutating refs, dynamic refs, and pi.bash shell scanning
+	const longPadding = "x".repeat(300);
+	assert.match(
+		fabricExecWriteBlock(`await tools.call({ args: { note: "${longPadding}" }, ref: "state.transition" })`) ?? "",
+		/tools\.call\(state\.transition\)/,
+	);
+	assert.match(
+		fabricExecWriteBlock(`await tools.call({ args: { note: "${longPadding}" }, ref: "mcp.github.push_files" })`) ?? "",
+		/tools\.call\(mcp\.github\.push_files\)/,
+	);
+	assert.match(fabricExecWriteBlock(`const r = "pi.write"; await tools.call({ ref: r, args: {} })`) ?? "", /dynamic ref/);
+	assert.match(fabricExecWriteBlock("await tools.call({ ref: `agents.${op}`, args: {} })") ?? "", /dynamic ref/);
+	assert.match(fabricExecWriteBlock(`await tools.call(req)`) ?? "", /dynamic ref/);
+	assert.match(
+		fabricExecWriteBlock(`await tools.call({ ref: "pi.bash", args: { cmd: "hc --json file write /tmp/x" } })`) ?? "",
+		/hc file write/,
+	);
+	assert.equal(
+		fabricExecWriteBlock(`await tools.call({ args: { note: "${longPadding}" }, ref: "tasks.list" })`),
+		undefined,
+	);
+	assert.equal(
+		fabricExecWriteBlock(`await tools.call({ ref: "pi.bash", args: { cmd: "hc --json ls && herdr-app status" } })`),
+		undefined,
+	);
 
-	// Blocked mutating hc / herdr-app commands inside pi.bash or payloads
-	assert.match(fabricExecWriteBlock(`await pi.bash({ cmd: "timeout 10 hc run --bg investigator 'hi'" })`)!, /hc run/);
-	assert.match(fabricExecWriteBlock(`await pi.bash({ cmd: "hc kill t4xz" })`)!, /hc kill/);
-	assert.match(fabricExecWriteBlock(`await pi.bash({ cmd: "herdr-app do tab.new --name x" })`)!, /herdr-app do/);
-	assert.match(fabricExecWriteBlock(`await pi.bash({ cmd: π.cmd })`, { cmd: "hc send t4xz hi" })!, /hc send/);
+	// Blocked mutating hc / herdr-app commands via direct pi.bash, dynamic var, or Unicode π payloads
+	assert.match(fabricExecWriteBlock(`await pi.bash({ cmd: "timeout 10 hc --json run --bg investigator 'hi'" })`) ?? "", /hc run/);
+	assert.match(fabricExecWriteBlock(`await pi.bash({ cmd: "hc keys t4xz enter" })`) ?? "", /hc keys/);
+	assert.match(fabricExecWriteBlock(`await pi.bash({ cmd: "hc --json file write /tmp/x" })`) ?? "", /hc file write/);
+	assert.match(fabricExecWriteBlock(`await pi.bash({ cmd: "herdr-app shot /tmp/out.png" })`) ?? "", /herdr-app shot/);
+	assert.match(fabricExecWriteBlock(`await pi.bash({ cmd: π.cmd })`, { cmd: "hc send t4xz hi" }) ?? "", /hc send/);
+	assert.match(fabricExecWriteBlock(`await pi.bash({ cmd: π["cmd"] })`, { cmd: "hc interrupt t4xz" }) ?? "", /hc interrupt/);
 
 	// Wired through helperToolBlock for both fabric_exec and bash
-	assert.equal(helperToolBlock("fabric_exec", ["fabric_exec"], { code: `await pi.edit({ path: "x", old: "a", new: "b" })` })?.block, true);
-	assert.equal(helperToolBlock("bash", ["bash"], { command: "hc run --bg investigator 'hi'" })?.block, true);
-	assert.equal(helperToolBlock("bash", ["bash"], { command: "rg 'hc run' README.md && hc ls --all" }), undefined);
+	assert.equal(helperToolBlock("fabric_exec", ["fabric_exec"], { code: `await state.transition({ event: "x" })` })?.block, true);
+	assert.equal(helperToolBlock("bash", ["bash"], { command: "hc --json file write /tmp/x" })?.block, true);
+	assert.equal(helperToolBlock("bash", ["bash"], { command: "rg 'hc run' README.md && hc --json ls --all" }), undefined);
 });
 
-test("shellMutatingCommand distinguishes command positions from quoted arguments", () => {
-	assert.equal(shellMutatingCommand("hc ls --all && hc get t4xz && hc read --lines 20 t4xz"), undefined);
-	assert.equal(shellMutatingCommand("herdr-app ls | jq '.spaces'"), undefined);
-	assert.equal(shellMutatingCommand("grep -n 'hc run' agent/AGENTS.md"), undefined);
-	assert.equal(shellMutatingCommand("timeout 30 hc run --bg --name w investigator 'hi'"), "hc run");
-	assert.equal(shellMutatingCommand("cd /tmp && env FOO=1 hc rm t4z1"), "hc rm");
-	assert.equal(shellMutatingCommand("herdr-app do space.new --name x"), "herdr-app do");
+test("shellMutatingCommand default-denies mutating hc and herdr-app commands and allows read-only ones", () => {
+	const allowed = [
+		"hc --help",
+		"hc -h",
+		"hc -V",
+		"hc --version",
+		"hc --skill",
+		"hc --licenses",
+		"hc help",
+		"hc run --help",
+		"hc file --help",
+		"hc file write --help",
+		"hc ls --all && hc --json get t4xz && hc read --lines 20 t4xz",
+		"hc wait t4xz && hc templates && hc events && hc schema",
+		"hc file read README.md && hc --json file read src/a.ts",
+		"hc server status && hc --json server status",
+		"hc machine ls && hc --json machine ls",
+		"herdr-app ls | jq '.spaces'",
+		"herdr-app status && herdr-app commands && herdr-app check ./mod && herdr-app --help && herdr-app --version && herdr-app --skill",
+		"grep -n 'hc run' agent/AGENTS.md",
+	];
+	for (const cmd of allowed) {
+		assert.equal(shellMutatingCommand(cmd), undefined, `expected read-only command allowed: ${cmd}`);
+	}
+
+	const blocked: [string, string][] = [
+		["hc", "hc"],
+		["hc --json", "hc"],
+		["timeout 30 hc run --bg --name w investigator 'hi'", "hc run"],
+		["hc --json run --bg builder 'hi'", "hc run"],
+		["/usr/local/bin/hc run builder 'hi'", "hc run"],
+		["hc keys t4xz enter", "hc keys"],
+		["hc interrupt t4xz", "hc interrupt"],
+		["hc put t4xz /tmp/file", "hc put"],
+		["hc keep t4xz", "hc keep"],
+		["hc exec 'rm -rf /tmp/x'", "hc exec"],
+		["hc attach t4xz", "hc attach"],
+		["hc connect", "hc connect"],
+		["hc update", "hc update"],
+		["hc send t4xz hi", "hc send"],
+		["hc kill t4xz", "hc kill"],
+		["cd /tmp && env FOO=1 hc rm t4z1", "hc rm"],
+		["hc label t4xz a=b", "hc label"],
+		["hc file write /tmp/x", "hc file write"],
+		["hc --json file write /tmp/x", "hc file write"],
+		["hc file edit /tmp/x --old a --new b", "hc file edit"],
+		["hc file", "hc file"],
+		["hc server start", "hc server start"],
+		["hc server stop", "hc server stop"],
+		["hc server restart", "hc server restart"],
+		["hc machine add vps", "hc machine add"],
+		["hc machine login vps", "hc machine login"],
+		["hc machine update vps", "hc machine update"],
+		["hc machine rename vps prod", "hc machine rename"],
+		["hc machine rm vps", "hc machine rm"],
+		["herdr-app", "herdr-app"],
+		["herdr-app do space.new --name x", "herdr-app do"],
+		["herdr-app feedback 'hello'", "herdr-app feedback"],
+		["herdr-app shot /tmp/out.png", "herdr-app shot"],
+		["sh -c 'hc --json file write /tmp/x'", "hc file write"],
+	];
+	for (const [cmd, expected] of blocked) {
+		assert.equal(shellMutatingCommand(cmd), expected, `expected ${expected} blocked for: ${cmd}`);
+	}
 });
 
-test("extractHcRunBrief and replaceHcRunBrief handle /better-prefixed hc run briefs safely", () => {
-	const cmd = `timeout 30 hc run --bg --name fix-a --cwd /tmp/repo builder "/better fix the add() bug in src/math.ts"`;
+test("extractHcRunBrief and replaceHcRunBrief handle /better-prefixed hc run briefs with optional global flags", () => {
+	const cmd = `timeout 30 hc --json run --bg --name fix-a --cwd=/tmp/repo builder "/better fix the add() bug in src/math.ts"`;
 	const hit = extractHcRunBrief(cmd);
 	assert.ok(hit);
 	assert.equal(hit.brief, "fix the add() bug in src/math.ts");
@@ -137,7 +391,7 @@ test("extractHcRunBrief and replaceHcRunBrief handle /better-prefixed hc run bri
 	const replaced = replaceHcRunBrief(cmd, hit, `Fix add() in src/math.ts and run 'bun test'`);
 	assert.equal(
 		replaced,
-		"timeout 30 hc run --bg --name fix-a --cwd /tmp/repo builder 'Fix add() in src/math.ts and run '\\''bun test'\\'''",
+		"timeout 30 hc --json run --bg --name fix-a --cwd=/tmp/repo builder 'Fix add() in src/math.ts and run '\\''bun test'\\'''",
 	);
 
 	// Unmarked hc run commands are untouched

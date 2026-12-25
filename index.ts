@@ -287,6 +287,7 @@ export default function (pi: ExtensionAPI) {
 	const briefRuns = new AbortController();
 	let briefsChecking = 0;
 	let boomerangRunning = false;
+	let boomerangGuarding = false;
 
 	const checkSubagentBrief = async (ctx: ExtensionContext, brief: string, targetCwd: string, meta?: Record<string, unknown>): Promise<string> => {
 		if (!brief) throw new Error("A /better subagent brief needs the brief after /better.");
@@ -319,6 +320,7 @@ export default function (pi: ExtensionAPI) {
 		// 2) Pi Fabric `fabric_exec` payloads (`payloads.<key>: "/better ..."`),
 		// 3) direct `bash` `hc run` commands whose quoted task argument starts with `/better `.
 		pi.on("tool_call", async (event, ctx) => {
+			if (boomerangGuarding) return helperToolBlock(event.toolName, pi.getActiveTools(), event.input);
 			const input = event.input as Record<string, unknown>;
 
 			const single = event.toolName === "subagent" && typeof input.agent === "string" && input.action === undefined;
@@ -503,9 +505,12 @@ export default function (pi: ExtensionAPI) {
 				}
 				const branchPoint = ctx.sessionManager.getLeafId()!;
 
+				// Arm the read-only guard only after any prior in-flight turn finishes.
+				boomerangGuarding = true;
 				// triggerTurn starts the turn right away, so waitForIdle waits for it.
 				pi.sendMessage({ customType: "better-boomerang", content: buildHelperTask(helper(), prompt), display: false }, { triggerTurn: true });
 				await ctx.waitForIdle();
+				boomerangGuarding = false;
 
 				const branch = ctx.sessionManager.getBranch();
 				const start = branch.findIndex((entry) => entry.id === branchPoint);
@@ -527,6 +532,7 @@ export default function (pi: ExtensionAPI) {
 				// navigateTree keeps the same session, so this ctx and pi stay valid.
 				handOver(pi, ctx, improved);
 			} finally {
+				boomerangGuarding = false;
 				boomerangRunning = false;
 			}
 		},
