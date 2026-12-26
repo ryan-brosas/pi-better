@@ -1,4 +1,8 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import {
 	buildHelperEnv,
@@ -357,16 +361,28 @@ test("shellMutatingCommand default-denies reflex, ovnfs, and supercomputer mutat
 });
 
 test("shellWriteBlock allows read-only shell inspection and blocks writes, redirects, wrappers, substitutions, and mutating git", () => {
+	const helperEnv = buildHelperEnv({ PATH: "/usr/bin", HOME: "/home/tester" });
 	const allowed = [
 		"ls -la",
 		"cat README.md | grep -n hc",
+		"/bin/cat README.md",
+		"/opt/homebrew/bin/rg -n 'hc run' src",
 		"rg -n 'hc run' src",
 		"git status && git log --oneline -5 && git diff --stat",
 		"git branch -a && git branch --show-current",
 		"git branch --contains HEAD && git branch --no-contains main && git branch --merged main",
 		"git branch --list 'feat/*' && git tag --list 'v*' && git tag -l --sort=-v:refname 'v*'",
 		"git tag --contains HEAD && git tag --points-at HEAD",
-		'git diff -- "$FILE" && git grep -e "$PAT" -- "$FILE"',
+		'git diff --no-ext-diff --no-textconv -- "$FILE" && git grep -e "$PAT" -- "$FILE"',
+		"git show --no-ext-diff --no-textconv HEAD && git show --stat HEAD && git show HEAD:README.md",
+		"git show --no-ext-diff --no-textconv HEAD@{0}",
+		"git log -p --no-ext-diff --no-textconv -1 && git log -S foo --no-ext-diff --no-textconv -1",
+		"git blame --no-textconv HEAD -- README.md",
+		"git cat-file -p HEAD:README.md && git cat-file -t HEAD",
+		"file -b --mime-type guard.ts && file -i guard.ts && file -- guard.ts",
+		"yarn --version && yarn list && pip list && cargo --version && npm pkg get name",
+		"zsh -f -c 'cat README.md' && zsh -fc 'git log --oneline -1' && zsh --no-rcs -c 'cat README.md'",
+		`echo "{a,b}" && printf '{1..3}'`,
 		'gh api -H "Accept: application/vnd.github+json" -q ".name" "repos/$OWNER/$REPO"',
 		'gh api -- "$ENDPOINT"',
 		"git st\\\natus",
@@ -406,7 +422,7 @@ test("shellWriteBlock allows read-only shell inspection and blocks writes, redir
 		"xargs awk '{ print $1 }' --",
 		"xargs -I{} grep -n foo -- {}",
 		"xargs -I{} sed -n '1,5p' -- {}",
-		"xargs -I{} git diff -- {}",
+		"xargs -I{} git diff --no-ext-diff --no-textconv -- {}",
 		"/usr/bin/timeout 10 git log -1",
 		"/usr/bin/time -p git status",
 		"command -v git",
@@ -430,8 +446,14 @@ test("shellWriteBlock allows read-only shell inspection and blocks writes, redir
 		"awk '{ print $1 }' -",
 	];
 	for (const cmd of allowed) {
-		assert.equal(shellWriteBlock(cmd), undefined, `expected read-only shell allowed: ${cmd}`);
+		assert.equal(shellWriteBlock(cmd, helperEnv), undefined, `expected read-only shell allowed: ${cmd}`);
 	}
+	// Outside helperEnv (e.g. /better-boomerang), explicit safe -c core.fsmonitor=false still admits index-reading git commands.
+	assert.equal(shellWriteBlock("git -c core.fsmonitor=false status --short", {}), undefined);
+	assert.equal(shellWriteBlock("git -c core.fsmonitor=false diff --no-ext-diff --no-textconv -- README.md", {}), undefined);
+	assert.equal(shellWriteBlock("git -c core.fsmonitor=false blame --no-textconv HEAD -- README.md", {}), undefined);
+	assert.equal(shellWriteBlock("git log --oneline -5", {}), undefined);
+	assert.equal(shellWriteBlock("git cat-file -p HEAD:README.md", {}), undefined);
 
 	const blocked: [string, RegExp][] = [
 		["echo hi > /tmp/x", /redirection/],
@@ -599,7 +621,8 @@ test("shellWriteBlock allows read-only shell inspection and blocks writes, redir
 		["xargs sed -n '1,5p'", /xargs sed/],
 		["xargs awk '{ print $1 }'", /xargs awk/],
 		["xargs find .", /xargs find/],
-		["xargs git diff", /xargs git/],
+		["xargs git diff", /git diff/],
+		["xargs git diff --no-ext-diff --no-textconv", /xargs git/],
 		["xargs -I{} sed 's/a/{}/g' README.md", /^sed$/],
 		["xargs -I{} sed -n '1,5p' {}", /^sed$/],
 		["xargs -I{} git diff {}", /git diff/],
@@ -680,8 +703,8 @@ test("shellWriteBlock allows read-only shell inspection and blocks writes, redir
 		["python3.13 script.py", /^python3\.13$/],
 		["ruby3.3 -e 'puts 1'", /^ruby3\.3$/],
 		["perl5.38 -e 1", /^perl5\.38$/],
-		["./build.sh", /^build\.sh$/],
-		["/tmp/custom-tool", /^custom-tool$/],
+		["./build.sh", /^\.\/build\.sh$/],
+		["/tmp/custom-tool", /^\/tmp\/custom-tool$/],
 		["sudo git status", /^sudo$/],
 		["export TAR_OPTIONS='--checkpoint-action=exec=id'", /^export$/],
 		["uniq in.txt out.txt", /uniq write/],
@@ -720,11 +743,70 @@ test("shellWriteBlock allows read-only shell inspection and blocks writes, redir
 		['env -u "$NAME" git status', /^env$/],
 		["bash -lc 'git status'", /^bash -l$/],
 		["zsh -c 'git status'", /^zsh$/],
-		["git diff --ext-diff", /git diff --output/],
+		["zsh -fl -c 'cat README.md'", /^zsh -l$/],
+		["zsh -c 'echo -f'", /^zsh$/],
+		["zsh -f -c 'rm -rf /tmp/x'", /^rm$/],
+		["git diff --ext-diff", /git diff --ext-diff/],
+		// Pass 9: untrusted executable paths, unquoted brace expansions, file abbreviations, bare yarn/pkg managers, git filters/textconv/fsmonitor.
+		["./cat README.md", /^\.\/cat$/],
+		["../cat README.md", /^\.\.\/cat$/],
+		["bin/cat README.md", /^bin\/cat$/],
+		["/tmp/cat README.md", /^\/tmp\/cat$/],
+		["/usr/bin/../tmp/cat README.md", /^\/usr\/bin\/\.\.\/tmp\/cat$/],
+		["./env git log -1", /^\.\/env$/],
+		["/tmp/timeout 10 git log -1", /^\/tmp\/timeout$/],
+		["xargs ./cat", /^\.\/cat$/],
+		["busybox ./cat README.md", /^busybox$/],
+		["uniq {input.txt,output.txt}", /brace expansion/],
+		["uniq {a..b}", /brace expansion/],
+		["git diff --no-ext-diff --no-textconv {--output=/tmp/x,HEAD}", /brace expansion/],
+		["cat ${VAR}{a,b}", /brace expansion/],
+		["uniq a@{b,c}", /brace expansion/],
+		["file --comp", /^file$/],
+		["file --com", /^file$/],
+		["file -S README.md", /^file$/],
+		["file --no-sandbox README.md", /^file$/],
+		["file --no-sand README.md", /^file$/],
+		["yarn", /^yarn$/],
+		["yarn install", /^yarn install$/],
+		["npm", /^npm$/],
+		["pnpm", /^pnpm$/],
+		["pip", /^pip$/],
+		["pip3", /^pip3$/],
+		["cargo", /^cargo$/],
+		["cargo metadata", /^cargo metadata$/],
+		["npm pkg set foo=bar", /^npm pkg$/],
+		["git cat-file --filters HEAD:README.md", /git cat-file --filters/],
+		["git cat-file --textconv HEAD:README.md", /git cat-file --textconv/],
+		["git cat-file --batch-command", /git cat-file --batch-command/],
+		["git cat-file --path=a.txt -p HEAD:a.txt", /^git cat-file$/],
+		["git diff", /git diff \(requires --no-ext-diff --no-textconv\)/],
+		["git diff --no-ext-diff", /git diff \(requires --no-ext-diff --no-textconv\)/],
+		["git diff --no-textconv", /git diff \(requires --no-ext-diff --no-textconv\)/],
+		["git diff --stat --patch", /git diff \(requires --no-ext-diff --no-textconv\)/],
+		["git diff -- --no-ext-diff --no-textconv", /git diff \(requires --no-ext-diff --no-textconv\)/],
+		["git diff -S --no-ext-diff --no-textconv", /git diff \(requires --no-ext-diff --no-textconv\)/],
+		["git show HEAD", /git show \(requires --no-ext-diff --no-textconv\)/],
+		["git log -p -1", /git log \(requires --no-ext-diff --no-textconv\)/],
+		["git log -S foo -1", /git log \(requires --no-ext-diff --no-textconv\)/],
+		["git log --grep --no-ext-diff -p -1", /git log \(requires --no-ext-diff --no-textconv\)/],
+		["git blame README.md", /git blame \(requires --no-textconv\)/],
+		["git grep --textconv foo", /git grep --textconv/],
+		["git stash show -p", /git stash show \(requires --no-ext-diff --no-textconv\)/],
+		["git -c diff.external=evil status", /^git -c$/],
+		["env -u GIT_CONFIG_COUNT git status", /env -u GIT_CONFIG_COUNT/],
+		["env -u GIT_CONFIG_KEY_0 git status", /env -u GIT_CONFIG_KEY_0/],
+		["tar -tf user@host:archive.tar", /tar write/],
+		["rg --hostname-bin=/tmp/evil foo src", /rg --pre/],
 	];
 	for (const [cmd, expected] of blocked) {
-		assert.match(shellWriteBlock(cmd) ?? "", expected, `expected shell write blocked for: ${cmd}`);
+		assert.match(shellWriteBlock(cmd, helperEnv) ?? "", expected, `expected shell write blocked for: ${cmd}`);
 	}
+	// Without helperEnv or explicit -c core.fsmonitor=false, index-reading git commands fail closed against repo core.fsmonitor.
+	assert.match(shellWriteBlock("git status", {}) ?? "", /fsmonitor/);
+	assert.match(shellWriteBlock("git diff --no-ext-diff --no-textconv", {}) ?? "", /fsmonitor/);
+	assert.match(shellWriteBlock("git blame --no-textconv HEAD -- README.md", {}) ?? "", /fsmonitor/);
+	assert.match(shellWriteBlock("git stash show", {}) ?? "", /requires --no-ext-diff --no-textconv/);
 });
 
 test("buildHelperEnv strips option-injecting config vars and shellWriteBlock/fabricExecWriteBlock reject inherited config overrides", () => {
@@ -754,6 +836,14 @@ test("buildHelperEnv strips option-injecting config vars and shellWriteBlock/fab
 	assert.equal(helperEnv.PAGER, "cat");
 	assert.equal(helperEnv.GIT_PAGER, "cat");
 	assert.equal(helperEnv.GH_PAGER, "cat");
+	assert.equal(helperEnv.GIT_CONFIG_NOSYSTEM, "1");
+	assert.equal(helperEnv.GIT_CONFIG_GLOBAL, "/dev/null");
+	assert.equal(helperEnv.GIT_ATTR_NOSYSTEM, "1");
+	assert.equal(helperEnv.GIT_CONFIG_COUNT, "6");
+	assert.equal(helperEnv.GIT_CONFIG_KEY_0, "core.fsmonitor");
+	assert.equal(helperEnv.GIT_CONFIG_VALUE_0, "false");
+	assert.equal(helperEnv.GIT_CONFIG_KEY_1, "core.pager");
+	assert.equal(helperEnv.GIT_CONFIG_VALUE_1, "cat");
 	for (const stripped of [
 		"HC_TERMINAL_ID",
 		"HERDR_PANE_ID",
@@ -764,12 +854,11 @@ test("buildHelperEnv strips option-injecting config vars and shellWriteBlock/fab
 		"CURL_HOME",
 		"BASH_ENV",
 		"ENV",
-		"GIT_CONFIG_GLOBAL",
+		"GIT_CONFIG",
+		"GIT_CONFIG_SYSTEM",
 		"GIT_CONFIG_PARAMETERS",
-		"GIT_CONFIG_COUNT",
-		"GIT_CONFIG_KEY_0",
-		"GIT_CONFIG_VALUE_0",
 		"GIT_EXTERNAL_DIFF",
+		"GIT_ATTR_SOURCE",
 		"GIT_EXEC_PATH",
 	]) {
 		assert.equal(helperEnv[stripped], undefined, `expected ${stripped} stripped from helperEnv`);
@@ -785,20 +874,98 @@ test("buildHelperEnv strips option-injecting config vars and shellWriteBlock/fab
 	const taintedRg = { RIPGREP_CONFIG_PATH: "/tmp/rgrc" };
 	assert.match(shellWriteBlock("rg foo src", taintedRg) ?? "", /RIPGREP_CONFIG_PATH/);
 	assert.match(fabricExecWriteBlock(`await pi.bash({ cmd: "rg foo src" })`, undefined, taintedRg) ?? "", /RIPGREP_CONFIG_PATH/);
+	// Pass 9 #6: --no-config after -- or consumed as an option value must NOT satisfy the config exemption.
+	assert.match(shellWriteBlock("rg pattern -- --no-config", taintedRg) ?? "", /RIPGREP_CONFIG_PATH/);
+	assert.match(fabricExecWriteBlock(`await pi.bash({ cmd: "rg pattern -- --no-config" })`, undefined, taintedRg) ?? "", /RIPGREP_CONFIG_PATH/);
+	assert.match(shellWriteBlock("rg -e --no-config foo", taintedRg) ?? "", /RIPGREP_CONFIG_PATH/);
+	assert.match(shellWriteBlock("rg -ne --no-config foo", taintedRg) ?? "", /RIPGREP_CONFIG_PATH/);
+	assert.match(fabricExecWriteBlock(`await pi.bash({ cmd: "rg -e --no-config foo" })`, undefined, taintedRg) ?? "", /RIPGREP_CONFIG_PATH/);
 	assert.equal(shellWriteBlock("rg --no-config foo src", taintedRg), undefined);
+	assert.equal(shellWriteBlock("rg -n --no-config foo -- bar", taintedRg), undefined);
 	assert.equal(shellWriteBlock("rg foo src", helperEnv), undefined);
 
 	const taintedGit = { GIT_EXTERNAL_DIFF: "/tmp/evil" };
-	assert.match(shellWriteBlock("git diff", taintedGit) ?? "", /git \(env config\)/);
-	assert.match(fabricExecWriteBlock(`await pi.bash({ cmd: "git diff" })`, undefined, taintedGit) ?? "", /git \(env config\)/);
-	assert.equal(shellWriteBlock("git diff", helperEnv), undefined);
+	assert.match(shellWriteBlock("git diff --no-ext-diff --no-textconv", taintedGit) ?? "", /git \(env config\)/);
+	assert.match(fabricExecWriteBlock(`await pi.bash({ cmd: "git diff --no-ext-diff --no-textconv" })`, undefined, taintedGit) ?? "", /git \(env config\)/);
+	const tamperedHelperGit = { ...helperEnv, GIT_CONFIG_VALUE_0: "/tmp/evil" };
+	assert.match(shellWriteBlock("git status", tamperedHelperGit) ?? "", /git \(env config\)/);
+	assert.equal(shellWriteBlock("git diff --no-ext-diff --no-textconv", helperEnv), undefined);
+	assert.equal(shellWriteBlock("git status", helperEnv), undefined);
 
 	const taintedBash = { BASH_ENV: "/tmp/evil.sh" };
-	assert.match(shellWriteBlock("bash -c 'git status'", taintedBash) ?? "", /env startup/);
+	assert.match(shellWriteBlock("bash -c 'git log --oneline -1'", taintedBash) ?? "", /env startup/);
 	assert.equal(shellWriteBlock("bash -c 'git status'", helperEnv), undefined);
+	const taintedZsh = { ...helperEnv, ZDOTDIR: "/tmp/evil-zdot" };
+	assert.match(shellWriteBlock("zsh -f -c 'cat README.md'", taintedZsh) ?? "", /env startup/);
+	assert.equal(shellWriteBlock("zsh -f -c 'cat README.md'", helperEnv), undefined);
+});
+
+test("buildHelperEnv and guarded git commands execute zero configured fsmonitor/pager/ext-diff/textconv/smudge hooks in a real git repo", () => {
+	const root = mkdtempSync(join(tmpdir(), "pi-better-git-policy-"));
+	try {
+		const repoDir = join(root, "repo");
+		const fakeHome = join(root, "home");
+		const ranLog = join(root, "ran.log");
+		mkdirSync(repoDir);
+		mkdirSync(fakeHome);
+
+		const mkScript = (name: string, body: string): string => {
+			const p = join(root, name);
+			writeFileSync(p, `#!/bin/sh\n${body}\n`, "utf8");
+			chmodSync(p, 0o755);
+			return p;
+		};
+		const extDiff = mkScript("extdiff.sh", `echo EXT_DIFF >> "${ranLog}"`);
+		const textconv = mkScript("textconv.sh", `echo TEXTCONV >> "${ranLog}"; cat "$1"`);
+		const smudge = mkScript("smudge.sh", `echo SMUDGE >> "${ranLog}"; cat`);
+		const fsmon = mkScript("fsmon.sh", `echo FSMONITOR >> "${ranLog}"`);
+		const pager = mkScript("pager.sh", `echo PAGER >> "${ranLog}"; cat`);
+
+		const setupEnv = { PATH: process.env.PATH, HOME: fakeHome };
+		execFileSync("git", ["init", "-q"], { cwd: repoDir, env: setupEnv });
+		execFileSync("git", ["config", "user.email", "t@example.com"], { cwd: repoDir, env: setupEnv });
+		execFileSync("git", ["config", "user.name", "Test"], { cwd: repoDir, env: setupEnv });
+		writeFileSync(join(repoDir, "a.txt"), "hello\n", "utf8");
+		writeFileSync(join(repoDir, ".gitattributes"), "*.txt diff=evil filter=evil\n", "utf8");
+		execFileSync("git", ["add", "a.txt", ".gitattributes"], { cwd: repoDir, env: setupEnv });
+		execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: repoDir, env: setupEnv });
+		writeFileSync(join(repoDir, "a.txt"), "hello\nworld\n", "utf8");
+
+		// Configure repo .git/config and global ~/.gitconfig executables.
+		execFileSync("git", ["config", "diff.external", extDiff], { cwd: repoDir, env: setupEnv });
+		execFileSync("git", ["config", "diff.evil.textconv", textconv], { cwd: repoDir, env: setupEnv });
+		execFileSync("git", ["config", "filter.evil.smudge", smudge], { cwd: repoDir, env: setupEnv });
+		execFileSync("git", ["config", "core.fsmonitor", fsmon], { cwd: repoDir, env: setupEnv });
+		execFileSync("git", ["config", "core.pager", pager], { cwd: repoDir, env: setupEnv });
+		execFileSync("git", ["config", "stash.showPatch", "true"], { cwd: repoDir, env: setupEnv });
+		writeFileSync(join(fakeHome, ".gitconfig"), `[core]\n  fsmonitor = ${fsmon}\n  pager = ${pager}\n`, "utf8");
+
+		const helperEnv = buildHelperEnv({ PATH: process.env.PATH, HOME: fakeHome });
+		const safeCmds: [string, string[]][] = [
+			["git status --short", ["status", "--short"]],
+			["git diff --no-ext-diff --no-textconv -- a.txt", ["diff", "--no-ext-diff", "--no-textconv", "--", "a.txt"]],
+			["git diff --stat", ["diff", "--stat"]],
+			["git log --oneline -5", ["log", "--oneline", "-5"]],
+			["git log -p --no-ext-diff --no-textconv -1", ["log", "-p", "--no-ext-diff", "--no-textconv", "-1"]],
+			["git show --no-ext-diff --no-textconv HEAD", ["show", "--no-ext-diff", "--no-textconv", "HEAD"]],
+			["git show --stat HEAD", ["show", "--stat", "HEAD"]],
+			["git show HEAD:a.txt", ["show", "HEAD:a.txt"]],
+			["git cat-file -p HEAD:a.txt", ["cat-file", "-p", "HEAD:a.txt"]],
+			["git blame --no-textconv HEAD -- a.txt", ["blame", "--no-textconv", "HEAD", "--", "a.txt"]],
+			["git grep hello", ["grep", "hello"]],
+		];
+		for (const [cmd, argv] of safeCmds) {
+			assert.equal(shellWriteBlock(cmd, helperEnv), undefined, `expected allowed under helperEnv: ${cmd}`);
+			execFileSync("git", argv, { cwd: repoDir, env: helperEnv, stdio: "pipe" });
+		}
+		assert.equal(existsSync(ranLog), false, "no configured git hook/filter/extdiff/textconv/pager may run under helperEnv");
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
 });
 
 test("fabricExecWriteBlock allows read-only calls and string mentions, and blocks mutating Fabric, MCP, tools.call, and shell writes", () => {
+	const helperEnv = buildHelperEnv({ PATH: "/usr/bin", HOME: "/home/tester" });
 	const allowed = [
 		`const re = /['"]hc run['"]/;
 		const a = await pi.read("~/.pi/agent/fabric.json");
@@ -821,7 +988,8 @@ test("fabricExecWriteBlock allows read-only calls and string mentions, and block
 		`await pi.bash({ cmd: "gh api -X GET repos/ryan-brosas/pi-better" })`,
 		`await pi.bash({ cmd: "xargs sed -n '1,5p' --" })`,
 		`await pi.bash({ cmd: "git branch --contains HEAD && git tag --list 'v*'" })`,
-		`await pi.bash({ cmd: 'git diff -- "$FILE"' })`,
+		`await pi.bash({ cmd: 'git diff --no-ext-diff --no-textconv -- "$FILE"' })`,
+		`await pi.bash({ cmd: "zsh -f -c 'cat README.md' && file -b --mime-type guard.ts && yarn --version" })`,
 		'await pi.bash({ cmd: "git st\\\natus" })',
 		String.raw`await pi.bash({ cmd: "git st\\\natus" })`,
 		`await pi.bash({ cmd: 'curl -q -H "$HEADER" https://example.com' })`,
@@ -832,7 +1000,7 @@ test("fabricExecWriteBlock allows read-only calls and string mentions, and block
 		`const state = await pi.read("a.ts"); return { state, tools: 1 };`,
 	];
 	for (const code of allowed) {
-		assert.equal(fabricExecWriteBlock(code), undefined, `expected code allowed: ${code.slice(0, 80)}`);
+		assert.equal(fabricExecWriteBlock(code, undefined, helperEnv), undefined, `expected code allowed: ${code.slice(0, 80)}`);
 	}
 
 	const blockedSnippets: [string, RegExp][] = [
@@ -920,6 +1088,19 @@ test("fabricExecWriteBlock allows read-only calls and string mentions, and block
 		['await pi.bash({ cmd: \'TAR_OPTIONS="--checkpoint-action=exec=id" tar -tf archive.tar\' })', /TAR_OPTIONS=/],
 		['await pi.bash({ cmd: \'env TAR_OPTIONS="--checkpoint-action=exec=id" tar -tf archive.tar\' })', /TAR_OPTIONS=/],
 		['await pi.bash({ cmd: getCmd() })', /dynamic pi\.bash/],
+		// Pass 9: both-layer enforcement for local paths, brace expansion, file abbreviations, bare yarn, git filters/ext-diff/textconv, and zsh.
+		['await pi.bash({ cmd: "./cat README.md" })', /\.\/cat inside fabric_exec is off/],
+		['await pi.bash({ cmd: "./env git log -1" })', /\.\/env inside fabric_exec is off/],
+		['await pi.bash({ cmd: "uniq {input.txt,output.txt}" })', /brace expansion/],
+		['await pi.bash({ cmd: "uniq {a..b}" })', /brace expansion/],
+		['await pi.bash({ cmd: "file --comp" })', /file inside fabric_exec is off/],
+		['await pi.bash({ cmd: "yarn" })', /yarn inside fabric_exec is off/],
+		['await pi.bash({ cmd: "git cat-file --filters HEAD:README.md" })', /git cat-file --filters/],
+		['await pi.bash({ cmd: "git diff" })', /git diff \(requires --no-ext-diff --no-textconv\)/],
+		['await pi.bash({ cmd: "git show HEAD" })', /git show \(requires --no-ext-diff --no-textconv\)/],
+		['await pi.bash({ cmd: "git log -p -1" })', /git log \(requires --no-ext-diff --no-textconv\)/],
+		['await pi.bash({ cmd: "git blame README.md" })', /git blame \(requires --no-textconv\)/],
+		['await pi.bash({ cmd: "zsh -c \'git status\'" })', /zsh inside fabric_exec is off/],
 		// Finding 1: mutating Fabric actions rejected at Layer 2.
 		[`await agents.export({ id: "a1" })`, /agents\.export/],
 		[`await state.verify({})`, /state\.verify/],
@@ -938,7 +1119,7 @@ test("fabricExecWriteBlock allows read-only calls and string mentions, and block
 		[`await tools.call({ ref: "tasks.list" }, extra)`, /dynamic ref/],
 	];
 	for (const [code, re] of blockedSnippets) {
-		assert.match(fabricExecWriteBlock(code) ?? "", re, `expected block for: ${code}`);
+		assert.match(fabricExecWriteBlock(code, undefined, helperEnv) ?? "", re, `expected block for: ${code}`);
 	}
 
 	const longPadding = "x".repeat(300);

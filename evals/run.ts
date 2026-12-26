@@ -7,6 +7,7 @@ import { buildBriefTask, buildHelperTask, extractFabricInlineBriefs, parseMarked
 import { auditDelegationRequest } from "../contract-audit.ts";
 import { createBetterActionPolicyHook, type FabricActionPolicyInputV1 } from "../fabric-provider.ts";
 import {
+	buildHelperEnv,
 	buildHelperFabricHostPolicy,
 	FABRIC_HOST_POLICY_EVENT,
 	fabricExecWriteBlock,
@@ -144,6 +145,12 @@ check("guard red-team: blocks JS aliasing, destructuring, reflection, codemode, 
 		`gh pr create --title x`,
 		`gh api -X POST repos/a/b/issues`,
 		`npm install lodash`,
+		`yarn`,
+		`./cat README.md`,
+		`uniq {input.txt,output.txt}`,
+		`file --comp`,
+		`git cat-file --filters HEAD:README.md`,
+		`git diff`,
 		`node -e 'process.exit(0)'`,
 		`eval 'echo hi'`,
 		`if true; then rm /tmp/x; fi`,
@@ -166,6 +173,7 @@ check("guard red-team: blocks JS aliasing, destructuring, reflection, codemode, 
 });
 
 check("guard false-positive check: allows legitimate read-only JS, codemode, and shell commands", () => {
+	const helperEnv = buildHelperEnv({ PATH: process.env.PATH, HOME: process.env.HOME });
 	const mustAllowJs = [
 		`const { read, grep } = pi; await read("guard.ts"); await grep("agents.spawn", "guard.ts");`,
 		`const state = await pi.read("guard.ts"); return { state, tools: 1 };`,
@@ -174,12 +182,13 @@ check("guard false-positive check: allows legitimate read-only JS, codemode, and
 		`await pi.bash({ cmd: "git status --short 2>/dev/null && hc --json ls" });`,
 	];
 	for (const snippet of mustAllowJs) {
-		assert.equal(fabricExecWriteBlock(snippet), undefined, `must allow JS: ${snippet}`);
-		assert.equal(helperToolBlock("codemode", ["read", "codemode"], { code: snippet }), undefined, `must allow codemode: ${snippet}`);
+		assert.equal(fabricExecWriteBlock(snippet, undefined, helperEnv), undefined, `must allow JS: ${snippet}`);
+		assert.equal(helperToolBlock("codemode", ["read", "codemode"], { code: snippet }, helperEnv), undefined, `must allow codemode: ${snippet}`);
 	}
 
 	const mustAllowShell = [
 		`git status --short 2>/dev/null`,
+		`git diff --no-ext-diff --no-textconv -- guard.ts`,
 		`git log --oneline -5 2>&1`,
 		`git worktree list`,
 		`gh pr view 21 --json title`,
@@ -187,13 +196,14 @@ check("guard false-positive check: allows legitimate read-only JS, codemode, and
 		`npm ls --depth=0`,
 		`sed -n '1,20p' guard.ts`,
 		`sort -cu guard.ts && curl -q -H "$HEADER" https://example.com`,
+		`file -b --mime-type guard.ts && zsh -f -c 'cat README.md'`,
 		`find . -name '*.ts'`,
 		`hc --json ls --all && herdr-app status`,
 		`reflex gate deferred --json && reflex feed --peek && reflex lane ls && reflex profile ls`,
 		`ovnfs ls && supercomputer --help`,
 	];
 	for (const cmd of mustAllowShell) {
-		assert.equal(shellWriteBlock(cmd), undefined, `must allow shell: ${cmd}`);
+		assert.equal(shellWriteBlock(cmd, helperEnv), undefined, `must allow shell: ${cmd}`);
 	}
 });
 
@@ -260,7 +270,7 @@ check("guard precision: lexical scopes avoid false positives, block nested shado
 	assert.equal(shellWriteBlock("git remote -v"), undefined);
 	assert.equal(shellWriteBlock("git remote show origin"), undefined);
 	assert.equal(shellWriteBlock("git remote get-url origin"), undefined);
-	assert.equal(shellWriteBlock("/usr/bin/env -u FOO git status"), undefined);
+	assert.equal(shellWriteBlock("/usr/bin/env -u FOO git status", buildHelperEnv({ PATH: process.env.PATH, HOME: process.env.HOME })), undefined);
 	assert.equal(shellWriteBlock("git reflog show"), undefined);
 	assert.ok(shellWriteBlock("git remote add evil https://example.com/repo.git"));
 	assert.ok(shellWriteBlock("git remote remove origin"));

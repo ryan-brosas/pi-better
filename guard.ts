@@ -23,9 +23,12 @@ const HELPER_STRIPPED_ENV_VARS = [
 	"GIT_CONFIG",
 	"GIT_CONFIG_GLOBAL",
 	"GIT_CONFIG_SYSTEM",
+	"GIT_CONFIG_NOSYSTEM",
 	"GIT_CONFIG_PARAMETERS",
 	"GIT_CONFIG_COUNT",
 	"GIT_EXTERNAL_DIFF",
+	"GIT_ATTR_SOURCE",
+	"GIT_ATTR_NOSYSTEM",
 	"GIT_EXEC_PATH",
 	"GIT_SSH_COMMAND",
 	"GIT_SSH",
@@ -33,6 +36,17 @@ const HELPER_STRIPPED_ENV_VARS = [
 	"GIT_EDITOR",
 	"GIT_SEQUENCE_EDITOR",
 ] as const;
+
+const TRUSTED_HELPER_GIT_CONFIG = [
+	["core.fsmonitor", "false"],
+	["core.pager", "cat"],
+	["core.sshCommand", "false"],
+	["gpg.program", "false"],
+	["core.attributesFile", "/dev/null"],
+	["stash.showPatch", "false"],
+] as const;
+
+const SAFE_GIT_CLI_CONFIGS = new Set<string>(TRUSTED_HELPER_GIT_CONFIG.map(([k, v]) => `${k}=${v}`));
 
 /** Builds the controlled subprocess environment for disposable /better helpers. */
 export function buildHelperEnv(baseEnv: Readonly<Record<string, string | undefined>> = process.env): Record<string, string | undefined> {
@@ -44,6 +58,14 @@ export function buildHelperEnv(baseEnv: Readonly<Record<string, string | undefin
 	helperEnv.PAGER = "cat";
 	helperEnv.GIT_PAGER = "cat";
 	helperEnv.GH_PAGER = "cat";
+	helperEnv.GIT_CONFIG_NOSYSTEM = "1";
+	helperEnv.GIT_CONFIG_GLOBAL = "/dev/null";
+	helperEnv.GIT_ATTR_NOSYSTEM = "1";
+	helperEnv.GIT_CONFIG_COUNT = String(TRUSTED_HELPER_GIT_CONFIG.length);
+	for (let i = 0; i < TRUSTED_HELPER_GIT_CONFIG.length; i++) {
+		helperEnv[`GIT_CONFIG_KEY_${i}`] = TRUSTED_HELPER_GIT_CONFIG[i][0];
+		helperEnv[`GIT_CONFIG_VALUE_${i}`] = TRUSTED_HELPER_GIT_CONFIG[i][1];
+	}
 	return helperEnv;
 }
 // Read-only core tools, Pi Fabric full-code mode (guarded by fabricExecWriteBlock), and read-only navigation/research
@@ -875,7 +897,21 @@ const SAFE_SHELL_ENV_VARS = new Set([
 	"LINES",
 ]);
 
-const PROTECTIVE_ENV_VARS = new Set(["PAGER", "GIT_PAGER", "GH_PAGER", "HOME", "PATH"]);
+const PROTECTIVE_ENV_VARS = new Set([
+	"PAGER",
+	"GIT_PAGER",
+	"GH_PAGER",
+	"HOME",
+	"PATH",
+	"GIT_CONFIG_NOSYSTEM",
+	"GIT_CONFIG_GLOBAL",
+	"GIT_CONFIG_COUNT",
+	"GIT_ATTR_NOSYSTEM",
+]);
+
+function isProtectiveEnvVar(name: string): boolean {
+	return PROTECTIVE_ENV_VARS.has(name) || /^GIT_CONFIG_(?:KEY|VALUE)_\d+$/.test(name);
+}
 
 const GIT_UNSAFE_ENV_VARS = [
 	"GIT_CONFIG",
@@ -884,7 +920,44 @@ const GIT_UNSAFE_ENV_VARS = [
 	"GIT_CONFIG_PARAMETERS",
 	"GIT_CONFIG_COUNT",
 	"GIT_EXTERNAL_DIFF",
+	"GIT_ATTR_SOURCE",
 ] as const;
+
+function isTrustedHelperGitEnv(
+	env: Readonly<Record<string, string | undefined>>,
+	unsetEnv: ReadonlySet<string>,
+): boolean {
+	const get = (k: string): string | undefined => (unsetEnv.has(k) ? undefined : env[k]);
+	if (get("GIT_CONFIG_NOSYSTEM") !== "1") return false;
+	if (get("GIT_CONFIG_GLOBAL") !== "/dev/null") return false;
+	if (get("GIT_CONFIG_COUNT") !== String(TRUSTED_HELPER_GIT_CONFIG.length)) return false;
+	for (const forbidden of ["GIT_CONFIG", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_PARAMETERS", "GIT_EXTERNAL_DIFF", "GIT_ATTR_SOURCE"]) {
+		if (get(forbidden)) return false;
+	}
+	for (let i = 0; i < TRUSTED_HELPER_GIT_CONFIG.length; i++) {
+		if (get(`GIT_CONFIG_KEY_${i}`) !== TRUSTED_HELPER_GIT_CONFIG[i][0]) return false;
+		if (get(`GIT_CONFIG_VALUE_${i}`) !== TRUSTED_HELPER_GIT_CONFIG[i][1]) return false;
+	}
+	for (const key of Object.keys(env)) {
+		if (unsetEnv.has(key) || !env[key]) continue;
+		const m = /^GIT_CONFIG_(?:KEY|VALUE)_(\d+)$/.exec(key);
+		if (m && Number(m[1]) >= TRUSTED_HELPER_GIT_CONFIG.length) return false;
+	}
+	return true;
+}
+
+function hasUntrustedGitEnv(
+	env: Readonly<Record<string, string | undefined>>,
+	unsetEnv: ReadonlySet<string>,
+): boolean {
+	if (isTrustedHelperGitEnv(env, unsetEnv)) return false;
+	const get = (k: string): string | undefined => (unsetEnv.has(k) ? undefined : env[k]);
+	if (GIT_UNSAFE_ENV_VARS.some((name) => Boolean(get(name)))) return true;
+	for (const key of Object.keys(env)) {
+		if (!unsetEnv.has(key) && env[key] && /^GIT_CONFIG_(?:KEY|VALUE)_\d+$/.test(key)) return true;
+	}
+	return false;
+}
 
 /** Returns true only when a double-quoted ${...} expansion is guaranteed to produce a single argument. */
 function isSingleWordBraceExpansion(segment: string, start: number): boolean {
@@ -1010,6 +1083,8 @@ function tokenizeSegment(segment: string): ShellToken[] {
 			curSplitCapable = true;
 		} else if (ch === "*" || ch === "?" || ch === "[") {
 			curSplitCapable = true;
+		} else if (ch === "{" && segment[i + 1] !== "}" && segment[i - 1] !== "$") {
+			curSplitCapable = true;
 		}
 		cur += ch;
 	}
@@ -1053,7 +1128,7 @@ function unwrapEnvArgs(
 			if (tok.dynamic || j + 1 >= tokens.length || tokens[j + 1].dynamic || tokens[j + 1].splitCapable) return undefined;
 			const name = tokens[j + 1].value;
 			if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) return undefined;
-			if (PROTECTIVE_ENV_VARS.has(name)) pendingUnsafe.push(`env -u ${name}`);
+			if (isProtectiveEnvVar(name)) pendingUnsafe.push(`env -u ${name}`);
 			else pendingUnsets.push(name);
 			j += 2;
 			continue;
@@ -1062,7 +1137,7 @@ function unwrapEnvArgs(
 			if (tok.dynamic) return undefined;
 			const name = arg.slice("--unset=".length);
 			if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) return undefined;
-			if (PROTECTIVE_ENV_VARS.has(name)) pendingUnsafe.push(`env -u ${name}`);
+			if (isProtectiveEnvVar(name)) pendingUnsafe.push(`env -u ${name}`);
 			else pendingUnsets.push(name);
 			j++;
 			continue;
@@ -1203,9 +1278,20 @@ function unwrapWrapperCommand(
 		);
 	}
 	if (cmd === "busybox") {
-		return start < tokens.length && !tokens[start].value.startsWith("-") ? start : undefined;
+		return start < tokens.length && !tokens[start].value.startsWith("-") && !tokens[start].value.includes("/") ? start : undefined;
 	}
 	return undefined;
+}
+
+const TRUSTED_BIN_PATH_RE = /^(?:\/(?:usr\/(?:local\/)?)?bin|\/opt\/homebrew\/bin)\/[A-Za-z0-9._+-]+$/;
+
+function resolveTrustedCommandName(raw: string): string {
+	if (!raw.includes("/")) return raw;
+	if (TRUSTED_BIN_PATH_RE.test(raw)) {
+		const base = raw.slice(raw.lastIndexOf("/") + 1);
+		if (base !== "." && base !== "..") return base;
+	}
+	return raw;
 }
 
 function invocationFromTokens(tokens: readonly ShellToken[]): ShellInvocation | undefined {
@@ -1230,7 +1316,7 @@ function invocationFromTokens(tokens: readonly ShellToken[]): ShellInvocation | 
 			continue;
 		}
 		if (!tok.dynamic && !tok.splitCapable) {
-			const cmd = tok.value.split("/").pop() || tok.value;
+			const cmd = resolveTrustedCommandName(tok.value);
 			const nextIdx = unwrapWrapperCommand(cmd, tokens, idx + 1, unsetEnv, recordUnsafe);
 			if (nextIdx !== undefined) {
 				idx = nextIdx;
@@ -1252,7 +1338,7 @@ function invocationFromTokens(tokens: readonly ShellToken[]): ShellInvocation | 
 			unsetEnv,
 		};
 	}
-	const bin = rawBin.value.split("/").pop() || rawBin.value;
+	const bin = resolveTrustedCommandName(rawBin.value);
 	const rest = tokens.slice(idx + 1);
 	return {
 		bin,
@@ -1476,19 +1562,26 @@ const XARGS_VALUE_FLAGS = new Set([
 ]);
 
 function extractPosixShellScript(
+	bin: string,
 	args: readonly string[],
 	argDynamic?: readonly boolean[],
 	argSplitCapable?: readonly boolean[],
 ): string | undefined {
+	const standaloneRe = bin === "zsh" ? /^-[euxlpf]+$/ : /^-[euxlp]+$/;
+	const withCRe = bin === "zsh" ? /^-[euxlpf]*c$/ : /^-[euxlp]*c$/;
 	let i = 0;
 	while (i < args.length) {
 		if (argDynamic?.[i] || argSplitCapable?.[i]) return undefined;
 		const arg = args[i];
-		if (/^-[euxlp]+$/.test(arg)) {
+		if (
+			standaloneRe.test(arg) ||
+			(bin === "zsh" && (arg === "--no-rcs" || arg === "--norcs")) ||
+			(bin === "bash" && (arg === "--norc" || arg === "--noprofile"))
+		) {
 			i++;
 			continue;
 		}
-		if (/^-[euxlp]*c$/.test(arg)) {
+		if (withCRe.test(arg)) {
 			if (i + 1 === args.length - 1 && args[i + 1].length > 0 && !argDynamic?.[i + 1] && !argSplitCapable?.[i + 1]) {
 				return args[i + 1];
 			}
@@ -1510,7 +1603,7 @@ function shellControlInvocation(inv: ShellInvocation): string | undefined {
 	if (inv.bin === "ovnfs") return checkOvnfsInvocation(inv.args);
 	if (inv.bin === "supercomputer") return checkSupercomputerInvocation(inv.args);
 	if (POSIX_SHELL_BINS.has(inv.bin)) {
-		const script = extractPosixShellScript(inv.args, inv.argDynamic, inv.argSplitCapable);
+		const script = extractPosixShellScript(inv.bin, inv.args, inv.argDynamic, inv.argSplitCapable);
 		if (script) return shellMutatingCommand(script);
 	}
 	if (inv.bin === "eval" && inv.args.length > 0) return shellMutatingCommand(inv.args.join(" "));
@@ -2109,21 +2202,44 @@ function checkShellWriteInvocation(
 		return undefined;
 	}
 	if (bin === "rg") {
-		const hasNoConfig = args.some((a, i) => !argDynamic[i] && !argSplitCapable[i] && a === "--no-config");
-		if (effectiveEnv("RIPGREP_CONFIG_PATH") && !hasNoConfig) return "rg (RIPGREP_CONFIG_PATH)";
-		const rgValFlags = new Set(["-e", "--regexp", "-g", "--glob", "--iglob", "-t", "--type", "-T", "--type-not", "-f", "--file", "-m", "--max-count", "-A", "-B", "-C", "--after-context", "--before-context", "--context", "--color"]);
+		const rgValFlags = new Set([
+			"-e", "--regexp", "-g", "--glob", "--iglob", "-t", "--type", "-T", "--type-not",
+			"-f", "--file", "-m", "--max-count", "-A", "-B", "-C",
+			"--after-context", "--before-context", "--context", "--color", "--colors",
+			"-r", "--replace", "-E", "--encoding", "-j", "--threads",
+			"--max-depth", "-d", "--max-filesize", "--type-add", "--type-clear",
+			"--engine", "--sort", "--sortr", "--context-separator",
+			"--field-context-separator", "--field-match-separator", "--path-separator",
+			"--ignore-file",
+		]);
+		let hasNoConfig = false;
 		for (let i = 0; i < args.length; i++) {
 			const arg = args[i];
 			if (arg === "--" && !argDynamic[i] && !argSplitCapable[i]) break;
-			if (arg === "--pre" || arg.startsWith("--pre=") || arg === "--pre-glob" || arg.startsWith("--pre-glob=")) return "rg --pre";
+			if (
+				arg === "--pre" || arg.startsWith("--pre=") ||
+				arg === "--pre-glob" || arg.startsWith("--pre-glob=") ||
+				arg === "--hostname-bin" || arg.startsWith("--hostname-bin=")
+			) {
+				return "rg --pre";
+			}
 			if (argSplitCapable[i] && (argDynamic[i] || /^[?*[]/.test(arg))) return "rg";
-			if (!argDynamic[i] && !argSplitCapable[i] && rgValFlags.has(arg)) {
+			if (!argDynamic[i] && !argSplitCapable[i] && arg === "--no-config") {
+				hasNoConfig = true;
+				continue;
+			}
+			const takesNextShortVal =
+				arg.length >= 2 &&
+				/^-[a-zA-Z0-9]+$/.test(arg) &&
+				/^-[^egftTmABCrdEj-]*[egftTmABCrdEj]$/.test(arg);
+			if (!argDynamic[i] && !argSplitCapable[i] && (rgValFlags.has(arg) || takesNextShortVal)) {
 				if (i + 1 >= args.length || argSplitCapable[i + 1]) return "rg";
 				i++;
 				continue;
 			}
 			if (argDynamic[i] && (arg.startsWith("$") || arg.startsWith("-"))) return "rg";
 		}
+		if (effectiveEnv("RIPGREP_CONFIG_PATH") && !hasNoConfig) return "rg (RIPGREP_CONFIG_PATH)";
 		return undefined;
 	}
 	if (bin === "uniq") {
@@ -2207,12 +2323,84 @@ function checkShellWriteInvocation(
 		return undefined;
 	}
 	if (bin === "file") {
+		const boolFlags = new Set([
+			"-b", "--brief",
+			"-c", "--checking-printout",
+			"-d", "--debug",
+			"-E",
+			"-h", "--no-dereference",
+			"-i", "--mime",
+			"--apple",
+			"--extension",
+			"--mime-type",
+			"--mime-encoding",
+			"-k", "--keep-going",
+			"-l", "--list",
+			"-L", "--dereference",
+			"-n", "--no-buffer",
+			"-N", "--no-pad",
+			"-0", "--print0",
+			"-p", "--preserve-date",
+			"-r", "--raw",
+			"-s", "--special-files",
+			"-v", "--version",
+			"-z", "--uncompress",
+			"-Z", "--uncompress-noreport",
+			"--help",
+		]);
+		const valueFlags = new Set([
+			"-e", "--exclude",
+			"--exclude-quiet",
+			"-f", "--files-from",
+			"-F", "--separator",
+			"-m", "--magic-file",
+			"-P", "--parameter",
+		]);
+		const shortBoolRe = /^-[bcdEhiklLnN0prsvzZ]+$/;
+		const shortValOnlyRe = /^-[bcdEhiklLnN0prsvzZ]*[efFmP]$/;
+		const inlineValRe = /^(?:-[bcdEhiklLnN0prsvzZ]*[efFmP].+|--(?:exclude|exclude-quiet|files-from|separator|magic-file|parameter)=)/;
+		let usesUncompress = false;
+		let sawDoubleDash = false;
 		for (let i = 0; i < args.length; i++) {
 			const arg = args[i];
-			if (arg === "--" && !argDynamic[i] && !argSplitCapable[i]) break;
+			if (sawDoubleDash) {
+				if (argSplitCapable[i] && argDynamic[i]) return "file";
+				continue;
+			}
+			if (arg === "--") {
+				if (argDynamic[i] || argSplitCapable[i]) return "file";
+				sawDoubleDash = true;
+				continue;
+			}
+			if (arg === "-") continue;
 			if (arg === "-C" || arg === "--compile" || /^-[a-zA-Z]*C/.test(arg)) return "file -C";
 			if (argSplitCapable[i] && (argDynamic[i] || /^[?*[]/.test(arg))) return "file";
-			if (argDynamic[i] && (arg.startsWith("$") || arg.startsWith("-"))) return "file";
+			if (arg.startsWith("-")) {
+				if (!argDynamic[i] && !argSplitCapable[i] && (boolFlags.has(arg) || shortBoolRe.test(arg))) {
+					if (arg === "--uncompress" || arg === "--uncompress-noreport" || (shortBoolRe.test(arg) && /[zZ]/.test(arg))) {
+						usesUncompress = true;
+					}
+					continue;
+				}
+				if (!argDynamic[i] && !argSplitCapable[i] && (valueFlags.has(arg) || shortValOnlyRe.test(arg))) {
+					if (shortValOnlyRe.test(arg) && /[zZ]/.test(arg)) usesUncompress = true;
+					if (i + 1 >= args.length || argSplitCapable[i + 1]) return "file";
+					i++;
+					continue;
+				}
+				if (!argSplitCapable[i] && inlineValRe.test(arg)) {
+					if (!arg.startsWith("--") && /^-[bcdEhiklLnN0prsvzZ]*[zZ][bcdEhiklLnN0prsvzZ]*[efFmP]/.test(arg)) usesUncompress = true;
+					continue;
+				}
+				return "file";
+			}
+			if (argDynamic[i] && arg.startsWith("$")) return "file";
+		}
+		if (
+			usesUncompress &&
+			(effectiveEnv("GZIP") || effectiveEnv("BZIP") || effectiveEnv("BZIP2") || effectiveEnv("XZ_OPT") || effectiveEnv("XZ_DEFAULTS"))
+		) {
+			return "file (compressor env)";
 		}
 		return undefined;
 	}
@@ -2322,25 +2510,84 @@ function checkShellWriteInvocation(
 		return undefined;
 	}
 	if (bin === "git") {
-		if (GIT_UNSAFE_ENV_VARS.some((name) => Boolean(effectiveEnv(name)))) return "git (env config)";
+		if (hasUntrustedGitEnv(env, inv.unsetEnv)) return "git (env config)";
+		const trustedHelperGitEnv = isTrustedHelperGitEnv(env, inv.unsetEnv);
+		const globalBoolFlags = new Set([
+			"-v", "--version", "-h", "--help",
+			"--no-optional-locks", "--no-replace-objects", "--no-lazy-fetch", "--no-advice",
+			"--bare", "--literal-pathspecs", "--glob-pathspecs", "--noglob-pathspecs", "--icase-pathspecs",
+		]);
+		const globalValFlags = new Set(["-C", "--git-dir", "--work-tree", "--namespace", "--super-prefix"]);
+		const globalInlineValRe = /^(?:-C.+|--(?:git-dir|work-tree|namespace|super-prefix)=.+)$/;
+		let cliFsmonitorDisabled = false;
+		let cliPagerDisabled = false;
+		let cliGpgDisabled = false;
+		let cliStashNoPatch = false;
+		let sawPaginate = false;
+		const recordSafeCliConfig = (kv: string): boolean => {
+			if (!SAFE_GIT_CLI_CONFIGS.has(kv)) return false;
+			if (kv === "core.fsmonitor=false") cliFsmonitorDisabled = true;
+			if (kv === "core.pager=cat") cliPagerDisabled = true;
+			if (kv === "gpg.program=false") cliGpgDisabled = true;
+			if (kv === "stash.showPatch=false") cliStashNoPatch = true;
+			return true;
+		};
 		let idx = 0;
 		while (idx < args.length && args[idx].startsWith("-")) {
 			const flag = args[idx];
 			if (argDynamic[idx] || argSplitCapable[idx]) return "git";
+			if (flag === "-c") {
+				if (idx + 1 >= args.length || argDynamic[idx + 1] || argSplitCapable[idx + 1] || !recordSafeCliConfig(args[idx + 1])) {
+					return "git -c";
+				}
+				idx += 2;
+				continue;
+			}
+			if (flag.startsWith("-c")) {
+				if (!recordSafeCliConfig(flag.slice(2))) return "git -c";
+				idx++;
+				continue;
+			}
 			if (
-				flag === "-c" ||
-				flag.startsWith("-c") ||
 				flag === "--config-env" ||
 				flag.startsWith("--config-env=") ||
 				flag === "--exec-path" ||
-				flag.startsWith("--exec-path=")
+				flag.startsWith("--exec-path=") ||
+				flag === "--attr-source" ||
+				flag.startsWith("--attr-source=")
 			) {
 				return "git -c";
 			}
-			const takesVal = ["-C", "--git-dir", "--work-tree", "--namespace", "--super-prefix"].includes(flag) && idx + 1 < args.length;
-			if (takesVal && argSplitCapable[idx + 1]) return "git";
-			idx += takesVal ? 2 : 1;
+			if (flag === "-P" || flag === "--no-pager") {
+				cliPagerDisabled = true;
+				idx++;
+				continue;
+			}
+			if (flag === "-p" || flag === "--paginate") {
+				sawPaginate = true;
+				idx++;
+				continue;
+			}
+			if (globalBoolFlags.has(flag)) {
+				idx++;
+				continue;
+			}
+			if (globalValFlags.has(flag)) {
+				if (idx + 1 >= args.length || argSplitCapable[idx + 1]) return "git";
+				idx += 2;
+				continue;
+			}
+			if (globalInlineValRe.test(flag)) {
+				idx++;
+				continue;
+			}
+			return "git";
 		}
+		const hasSafeFsmonitor = trustedHelperGitEnv || cliFsmonitorDisabled;
+		const hasSafePager = trustedHelperGitEnv || cliPagerDisabled || effectiveEnv("GIT_PAGER") === "cat";
+		const hasSafeGpg = trustedHelperGitEnv || cliGpgDisabled;
+		const hasSafeStashNoPatch = trustedHelperGitEnv || cliStashNoPatch;
+		if (sawPaginate && !hasSafePager) return "git -p";
 		const sub = args[idx];
 		if (!sub) return undefined;
 		if (argDynamic[idx] || argSplitCapable[idx]) return "git";
@@ -2350,27 +2597,13 @@ function checkShellWriteInvocation(
 		const ddIdx = rest.findIndex((arg, k) => arg === "--" && !restDynamic[k] && !restSplit[k]);
 		const preDashLen = ddIdx === -1 ? rest.length : ddIdx;
 		const preDash = rest.slice(0, preDashLen);
-		const hasOutputOption = preDash.some((arg) => arg === "--output" || arg.startsWith("--output=") || arg === "--ext-diff");
-		const hasUnresolvedPreDashOption = (safeValFlags?: ReadonlySet<string>): boolean => {
-			for (let k = 0; k < preDashLen; k++) {
-				const arg = rest[k];
-				if (restSplit[k] && (restDynamic[k] || /^[?*[]/.test(arg))) return true;
-				if (!restDynamic[k] && !restSplit[k] && safeValFlags?.has(arg)) {
-					if (k + 1 >= preDashLen || restSplit[k + 1]) return true;
-					k++;
-					continue;
-				}
-				if (restDynamic[k] && (arg.startsWith("$") || arg.startsWith("-"))) return true;
-			}
-			return false;
-		};
 		const gitReadValFlags = new Set([
 			"-n",
 			"--max-count",
 			"-S",
 			"-G",
 			"-L",
-			...(sub === "grep" ? ["-e"] : []),
+			...(sub === "grep" ? ["-e", "-f"] : []),
 			"--grep",
 			"--author",
 			"--committer",
@@ -2378,19 +2611,152 @@ function checkShellWriteInvocation(
 			"--after",
 			"--until",
 			"--before",
+			"--skip",
+			"--date",
 		]);
-		const readSubs = new Set(["status", "log", "diff", "show", "rev-parse", "ls-files", "blame", "grep", "describe", "cat-file", "name-rev", "merge-base", "shortlog", "for-each-ref"]);
-		if (readSubs.has(sub)) {
-			if (hasOutputOption) return `git ${sub} --output`;
-			if (sub === "grep" && preDash.some((arg) => arg === "-O" || arg.startsWith("-O") || arg === "--open-files-in-pager" || arg.startsWith("--open-files-in-pager="))) {
-				return "git grep -O";
+		const nonPatchSummaryRe = /^(?:--stat(?:=.*)?|--numstat|--shortstat|--summary|--name-only|--name-status|--raw|--check|--dirstat(?:=.*)?|--no-patch|-s)$/;
+		const patchFlagRe = /^(?:-p|-u|-U.*|--patch|--patch-with-raw|--patch-with-stat|-c|--cc|--unified(?:=.*)?|--word-diff(?:=.*)?|--word-diff-regex(?:=.*)?|-S.*|-G.*|-L.*|--pickaxe-all|--pickaxe-regex|-[a-zA-Z]*[puSGL][a-zA-Z0-9]*)$/;
+		const scanGitPreDash = (
+			startOffset: number,
+			safeValFlags?: ReadonlySet<string>,
+		): {
+			unresolved: boolean;
+			forbidden?: string;
+			hasNoExtDiff: boolean;
+			hasNoTextconv: boolean;
+			hasNonPatchSummary: boolean;
+			hasPatchFlag: boolean;
+			positionals: string[];
+		} => {
+			let unresolved = false;
+			let forbidden: string | undefined;
+			let hasNoExtDiff = false;
+			let hasNoTextconv = false;
+			let hasNonPatchSummary = false;
+			let hasPatchFlag = false;
+			const positionals: string[] = [];
+			for (let k = startOffset; k < preDashLen; k++) {
+				const arg = rest[k];
+				if (arg === "--output" || arg.startsWith("--output=")) {
+					forbidden ??= `git ${sub} --output`;
+					continue;
+				}
+				if (arg === "--ext-diff") {
+					forbidden ??= `git ${sub} --ext-diff`;
+					continue;
+				}
+				if (arg === "--textconv") {
+					forbidden ??= `git ${sub} --textconv`;
+					continue;
+				}
+				if (arg === "--filters") {
+					forbidden ??= `git ${sub} --filters`;
+					continue;
+				}
+				if (arg === "--batch-command") {
+					forbidden ??= `git ${sub} --batch-command`;
+					continue;
+				}
+				if (arg === "-O" || arg.startsWith("-O") || arg === "--open-files-in-pager" || arg.startsWith("--open-files-in-pager=")) {
+					forbidden ??= `git ${sub} -O`;
+					continue;
+				}
+				if (!hasSafeGpg && (arg === "--show-signature" || /^--(?:pretty|format)=.*%G/.test(arg))) {
+					forbidden ??= `git ${sub} --show-signature`;
+					continue;
+				}
+				if (restSplit[k] && (restDynamic[k] || /^[?*[]/.test(arg))) {
+					unresolved = true;
+					continue;
+				}
+				if (!restDynamic[k] && !restSplit[k]) {
+					if (arg === "--no-ext-diff") {
+						hasNoExtDiff = true;
+						continue;
+					}
+					if (arg === "--no-textconv") {
+						hasNoTextconv = true;
+						continue;
+					}
+					if (nonPatchSummaryRe.test(arg)) hasNonPatchSummary = true;
+					if (patchFlagRe.test(arg)) hasPatchFlag = true;
+					if (safeValFlags?.has(arg)) {
+						if (k + 1 >= preDashLen || restSplit[k + 1]) {
+							unresolved = true;
+							continue;
+						}
+						k++;
+						continue;
+					}
+				}
+				if (restDynamic[k] && (arg.startsWith("$") || arg.startsWith("-"))) {
+					unresolved = true;
+					continue;
+				}
+				if (!arg.startsWith("-")) positionals.push(arg);
 			}
-			if (hasUnresolvedPreDashOption(gitReadValFlags)) return `git ${sub}`;
+			return { unresolved, forbidden, hasNoExtDiff, hasNoTextconv, hasNonPatchSummary, hasPatchFlag, positionals };
+		};
+		const hasUnresolvedPreDashOption = (safeValFlags?: ReadonlySet<string>): boolean =>
+			scanGitPreDash(0, safeValFlags).unresolved;
+		if (sub === "cat-file") {
+			const catFileBoolFlags = new Set([
+				"-t", "-s", "-e", "-p",
+				"--batch", "--batch-check", "--batch-all-objects",
+				"--buffer", "--unordered", "--allow-unknown-type", "--follow-symlinks",
+				"-z", "-Z", "--mailmap", "--no-mailmap", "--use-mailmap", "--no-use-mailmap",
+				"-h", "--help",
+			]);
+			const catFileInlineRe = /^--(?:batch|batch-check)=/;
+			for (let k = 0; k < preDashLen; k++) {
+				const arg = rest[k];
+				if (arg === "--filters" || arg === "--textconv" || arg === "--batch-command") return `git cat-file ${arg}`;
+				if (restSplit[k] && (restDynamic[k] || /^[?*[]/.test(arg))) return "git cat-file";
+				if (arg.startsWith("-")) {
+					if (!restDynamic[k] && !restSplit[k] && (catFileBoolFlags.has(arg) || catFileInlineRe.test(arg))) continue;
+					return "git cat-file";
+				}
+				if (restDynamic[k] && arg.startsWith("$")) return "git cat-file";
+			}
+			return undefined;
+		}
+		const fsmonitorSubs = new Set(["status", "diff", "blame", "grep", "ls-files"]);
+		const readSubs = new Set(["status", "log", "diff", "show", "rev-parse", "ls-files", "blame", "grep", "describe", "name-rev", "merge-base", "shortlog", "for-each-ref"]);
+		if (readSubs.has(sub)) {
+			const scan = scanGitPreDash(0, gitReadValFlags);
+			if (scan.forbidden) return scan.forbidden;
+			if (scan.unresolved) return `git ${sub}`;
+			if (fsmonitorSubs.has(sub) && !hasSafeFsmonitor) return `git ${sub} (fsmonitor)`;
+			if (sub === "diff") {
+				if ((scan.hasPatchFlag || !scan.hasNonPatchSummary) && !(scan.hasNoExtDiff && scan.hasNoTextconv)) {
+					return "git diff (requires --no-ext-diff --no-textconv)";
+				}
+			} else if (sub === "show") {
+				const pureBlobSpecs =
+					!scan.hasPatchFlag &&
+					!scan.hasNonPatchSummary &&
+					ddIdx === -1 &&
+					scan.positionals.length > 0 &&
+					scan.positionals.every((p) => p.includes(":"));
+				if (!pureBlobSpecs && (scan.hasPatchFlag || !scan.hasNonPatchSummary) && !(scan.hasNoExtDiff && scan.hasNoTextconv)) {
+					return "git show (requires --no-ext-diff --no-textconv)";
+				}
+			} else if (sub === "log") {
+				if (scan.hasPatchFlag && !(scan.hasNoExtDiff && scan.hasNoTextconv)) {
+					return "git log (requires --no-ext-diff --no-textconv)";
+				}
+			} else if (sub === "blame") {
+				if (!scan.hasNoTextconv) return "git blame (requires --no-textconv)";
+			}
 			return undefined;
 		}
 		if (sub === "reflog") {
-			if (hasOutputOption) return "git reflog --output";
-			if (hasUnresolvedPreDashOption(gitReadValFlags)) return "git reflog";
+			const scan = scanGitPreDash(0, gitReadValFlags);
+			if (scan.forbidden) return scan.forbidden;
+			if (scan.unresolved) return "git reflog";
+			if (scan.hasPatchFlag && !(scan.hasNoExtDiff && scan.hasNoTextconv)) {
+				return "git reflog (requires --no-ext-diff --no-textconv)";
+			}
 			if (rest.length === 0) return undefined;
 			if (!restDynamic[0] && !restSplit[0] && (rest[0] === "show" || rest[0] === "list" || rest[0] === "exists")) return undefined;
 			if (rest[0].startsWith("-") && !preDash.some((arg) => ["expire", "delete", "drop", "write"].includes(arg))) return undefined;
@@ -2468,10 +2834,26 @@ function checkShellWriteInvocation(
 			return `git ${sub}`;
 		}
 		if (sub === "stash") {
-			if (hasOutputOption) return "git stash --output";
-			if (hasUnresolvedPreDashOption(gitReadValFlags)) return "git stash";
-			if (!restDynamic[0] && !restSplit[0] && (rest[0] === "list" || rest[0] === "show")) return undefined;
-			return `git stash${rest[0] ? ` ${rest[0]}` : ""}`;
+			if (rest.length === 0 || restDynamic[0] || restSplit[0]) return "git stash";
+			if (rest[0] === "list") {
+				const scan = scanGitPreDash(1, gitReadValFlags);
+				if (scan.forbidden) return scan.forbidden;
+				if (scan.unresolved) return "git stash";
+				if (scan.hasPatchFlag && !(scan.hasNoExtDiff && scan.hasNoTextconv)) {
+					return "git stash (requires --no-ext-diff --no-textconv)";
+				}
+				return undefined;
+			}
+			if (rest[0] === "show") {
+				const scan = scanGitPreDash(1, gitReadValFlags);
+				if (scan.forbidden) return scan.forbidden;
+				if (scan.unresolved) return "git stash";
+				if ((scan.hasPatchFlag || (!hasSafeStashNoPatch && !scan.hasNonPatchSummary)) && !(scan.hasNoExtDiff && scan.hasNoTextconv)) {
+					return "git stash show (requires --no-ext-diff --no-textconv)";
+				}
+				return undefined;
+			}
+			return `git stash ${rest[0]}`;
 		}
 		if (sub === "config") {
 			if (hasUnresolvedPreDashOption()) return "git config";
@@ -2542,10 +2924,21 @@ function checkShellWriteInvocation(
 	}
 	if (["npm", "pnpm", "yarn", "pip", "pip3", "cargo"].includes(bin)) {
 		const sub = args[0];
-		if (!sub) return undefined;
-		if (argDynamic[0] || argSplitCapable[0]) return bin;
-		if (["--version", "-v", "-V", "--help", "-h", "ls", "list", "view", "info", "outdated", "why", "show"].includes(sub)) return undefined;
-		if (sub === "pkg" && !argDynamic[1] && !argSplitCapable[1] && args[1] === "get") return undefined;
+		if (!sub || argDynamic[0] || argSplitCapable[0]) return bin;
+		for (let i = 1; i < args.length; i++) {
+			if (argSplitCapable[i] && (argDynamic[i] || /^[?*[]/.test(args[i]))) return bin;
+			if (argDynamic[i] && (args[i].startsWith("$") || args[i].startsWith("-"))) return bin;
+		}
+		const pkgAllowed: Record<string, ReadonlySet<string>> = {
+			npm: new Set(["--version", "-v", "--help", "-h", "ls", "list", "view", "info", "show", "outdated", "why", "explain", "root", "prefix"]),
+			pnpm: new Set(["--version", "-v", "--help", "-h", "ls", "list", "view", "info", "show", "outdated", "why", "root"]),
+			yarn: new Set(["--version", "-v", "--help", "-h", "info", "list", "why", "outdated"]),
+			pip: new Set(["--version", "-V", "--help", "-h", "list", "show", "check", "freeze"]),
+			pip3: new Set(["--version", "-V", "--help", "-h", "list", "show", "check", "freeze"]),
+			cargo: new Set(["--version", "-V", "--help", "-h", "locate-project", "read-manifest"]),
+		};
+		if (pkgAllowed[bin]?.has(sub)) return undefined;
+		if (bin === "npm" && sub === "pkg" && !argDynamic[1] && !argSplitCapable[1] && args[1] === "get") return undefined;
 		return `${bin} ${sub}`;
 	}
 	if (bin === "curl") {
@@ -2654,10 +3047,20 @@ function checkShellWriteInvocation(
 			"--numeric-owner",
 			"--utc",
 			"--full-time",
+			"--force-local",
 		]);
 		const valueFlags = new Set(["-f", "--file", "--exclude", "-C", "--directory"]);
 		const inlineValRe = /^(?:-[tvzjJa]*f.+|--(?:file|exclude|directory)=)/;
 		let sawList = false;
+		let forceLocal = false;
+		let usesDecompress = false;
+		let sawRemoteArchive = false;
+		const isRemoteArchiveSpec = (spec: string): boolean => {
+			const colon = spec.indexOf(":");
+			if (colon === -1) return false;
+			const slash = spec.indexOf("/");
+			return slash === -1 || colon < slash;
+		};
 		for (let i = 0; i < args.length; i++) {
 			const arg = args[i];
 			if (arg === "--" && !argDynamic[i] && !argSplitCapable[i]) break;
@@ -2665,8 +3068,10 @@ function checkShellWriteInvocation(
 			if (i === 0 && !arg.startsWith("-")) {
 				if (argDynamic[0] || argSplitCapable[0] || !/^[tvzjJa]*t[tvzjJa]*f?$/.test(arg)) return "tar write";
 				sawList = true;
+				if (/[zjJa]/.test(arg)) usesDecompress = true;
 				if (arg.endsWith("f")) {
 					if (i + 1 >= args.length || argSplitCapable[i + 1]) return "tar write";
+					if (argDynamic[i + 1] || isRemoteArchiveSpec(args[i + 1])) sawRemoteArchive = true;
 					i++;
 				}
 				continue;
@@ -2674,27 +3079,48 @@ function checkShellWriteInvocation(
 			if (arg.startsWith("-")) {
 				if (!argDynamic[i] && !argSplitCapable[i] && boolFlags.has(arg)) {
 					if (arg === "--list") sawList = true;
+					if (arg === "--force-local") forceLocal = true;
+					if (["--gzip", "--gunzip", "--bzip2", "--xz", "--auto-compress"].includes(arg)) usesDecompress = true;
 					continue;
 				}
 				if (!argDynamic[i] && !argSplitCapable[i] && /^-[tvzjJa]+$/.test(arg)) {
 					if (arg.includes("t")) sawList = true;
+					if (/[zjJa]/.test(arg)) usesDecompress = true;
 					continue;
 				}
 				if (!argDynamic[i] && !argSplitCapable[i] && (valueFlags.has(arg) || /^-[tvzjJa]+f$/.test(arg))) {
 					if (arg.includes("t")) sawList = true;
+					if (/[zjJa]/.test(arg) && !arg.startsWith("--")) usesDecompress = true;
 					if (i + 1 >= args.length || argSplitCapable[i + 1]) return "tar write";
+					if (arg === "-f" || arg === "--file" || /^-[tvzjJa]+f$/.test(arg)) {
+						if (argDynamic[i + 1] || isRemoteArchiveSpec(args[i + 1])) sawRemoteArchive = true;
+					}
 					i++;
 					continue;
 				}
 				if (!argSplitCapable[i] && inlineValRe.test(arg)) {
 					if (/^-[tvzjJa]*t[tvzjJa]*f.+/.test(arg)) sawList = true;
+					if (/^-[tvzjJa]*[zjJa][tvzjJa]*f.+/.test(arg)) usesDecompress = true;
+					if (arg.startsWith("--file=")) {
+						const spec = arg.slice("--file=".length);
+						if (argDynamic[i] || isRemoteArchiveSpec(spec)) sawRemoteArchive = true;
+					} else if (/^-[tvzjJa]*f.+/.test(arg)) {
+						const spec = arg.slice(arg.indexOf("f") + 1);
+						if (argDynamic[i] || isRemoteArchiveSpec(spec)) sawRemoteArchive = true;
+					}
 					continue;
 				}
 				return "tar write";
 			}
 			if (argDynamic[i] && arg.startsWith("$")) return "tar write";
 		}
-		if (!sawList) return "tar write";
+		if (!sawList || (sawRemoteArchive && !forceLocal)) return "tar write";
+		if (
+			usesDecompress &&
+			(effectiveEnv("GZIP") || effectiveEnv("BZIP") || effectiveEnv("BZIP2") || effectiveEnv("XZ_OPT") || effectiveEnv("XZ_DEFAULTS"))
+		) {
+			return "tar (compressor env)";
+		}
 		return undefined;
 	}
 	if (["unzip", "gunzip", "bzip2", "bunzip2", "xz", "unxz"].includes(bin)) return bin;
@@ -2784,6 +3210,61 @@ function shellUnsupportedGrammar(command: string): string | undefined {
 		}
 		if (ch === "(" || ch === ")") return "shell subshell/group";
 		if (ch === "<") return command[i + 1] === "<" ? "shell here-doc/string <<" : "shell input redirection <";
+		if (ch === "$" && command[i + 1] === "{") {
+			// Skip balanced parameter expansion ${...} so adjacent brace expansions like ${VAR}{a,b} are still inspected.
+			let depth = 1;
+			let k = i + 2;
+			let innerQuote: "'" | '"' | null = null;
+			while (k < command.length && depth > 0) {
+				const c = command[k];
+				if (innerQuote === "'") {
+					if (c === "'") innerQuote = null;
+					k++;
+					continue;
+				}
+				if (c === "\\" && k + 1 < command.length) {
+					k += 2;
+					continue;
+				}
+				if (innerQuote === '"') {
+					if (c === '"') innerQuote = null;
+					k++;
+					continue;
+				}
+				if (c === "'" || c === '"') {
+					innerQuote = c;
+					k++;
+					continue;
+				}
+				if (c === "{") depth++;
+				else if (c === "}") depth--;
+				k++;
+			}
+			i = k - 1;
+			continue;
+		}
+		if (ch === "{") {
+			// Allow literal empty braces {} (e.g. xargs -I{} ... -- {}).
+			if (command[i + 1] === "}") {
+				i++;
+				continue;
+			}
+			// Allow plain git reflog selectors like HEAD@{0} or stash@{0} (no comma or '..').
+			if (command[i - 1] === "@") {
+				const closeIdx = command.indexOf("}", i + 1);
+				if (closeIdx > i + 1) {
+					const inner = command.slice(i + 1, closeIdx);
+					if (/^[A-Za-z0-9._:/+-]+$/.test(inner) && !inner.includes("..")) {
+						i = closeIdx;
+						continue;
+					}
+				}
+			}
+			const isStandaloneGroup =
+				(i === 0 || /[\s;|&]/.test(command[i - 1])) &&
+				(i + 1 >= command.length || /[\s;]/.test(command[i + 1]));
+			return isStandaloneGroup ? "shell compound syntax {" : "shell brace expansion";
+		}
 	}
 	return undefined;
 }
@@ -2850,12 +3331,13 @@ export function shellWriteBlock(
 		}
 		if (POSIX_SHELL_BINS.has(inv.bin)) {
 			if (isVersionOrHelpOnly(inv.args) && inv.argDynamic.every((d) => !d) && inv.argSplitCapable.every((s) => !s)) return undefined;
-			const script = extractPosixShellScript(inv.args, inv.argDynamic, inv.argSplitCapable);
+			const script = extractPosixShellScript(inv.bin, inv.args, inv.argDynamic, inv.argSplitCapable);
 			if (!script) return inv.bin;
 			const blocked = shellWriteBlock(script, env);
 			if (blocked) return blocked;
-			if (inv.args.some((a) => /^-[a-zA-Z]*l/.test(a))) return `${inv.bin} -l`;
-			if (inv.bin === "zsh" && !inv.args.some((a) => a === "-f" || a === "--no-rcs" || /^-[a-zA-Z]*f/.test(a))) return "zsh";
+			const preScriptArgs = inv.args.slice(0, -1);
+			if (preScriptArgs.some((a) => /^-[a-zA-Z]*l/.test(a))) return `${inv.bin} -l`;
+			if (inv.bin === "zsh" && !preScriptArgs.some((a) => a === "-f" || a === "--no-rcs" || a === "--norcs" || /^-[a-zA-Z]*f/.test(a))) return "zsh";
 			if (effectiveEnv("BASH_ENV") || effectiveEnv("ENV") || (inv.bin === "zsh" && effectiveEnv("ZDOTDIR"))) {
 				return `${inv.bin} (env startup)`;
 			}
