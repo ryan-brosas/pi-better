@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if git diff --cached --quiet; then
+  exit 0
+fi
+
+STAGE_DIR="$(mktemp -d)"
+trap 'rm -rf "$STAGE_DIR"' EXIT
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+
+git -C "$REPO_ROOT" checkout-index -a -f --prefix="$STAGE_DIR/"
+
+if [ -e "$REPO_ROOT/node_modules" ] && [ ! -e "$STAGE_DIR/node_modules" ] && [ ! -L "$STAGE_DIR/node_modules" ]; then
+  ln -s "$REPO_ROOT/node_modules" "$STAGE_DIR/node_modules"
+fi
+
+has_pi_peers=false
+for dir in \
+  "${PI_PACKAGES_DIR:-}" \
+  "${HOME:-}/.bun/install/global/node_modules/@earendil-works" \
+  "/opt/homebrew/lib/node_modules/@earendil-works/pi-coding-agent/node_modules/@earendil-works" \
+  "/usr/local/lib/node_modules/@earendil-works/pi-coding-agent/node_modules/@earendil-works"
+do
+  if [ -n "$dir" ] && [ -f "$dir/pi-tui/dist/index.js" ]; then
+    has_pi_peers=true
+    break
+  fi
+done
+
+cd "$STAGE_DIR"
+
+status=0
+if [ "$has_pi_peers" = true ] && [ -x node_modules/.bin/tsc ]; then
+  npm run verify > "$STAGE_DIR/.pre-commit.log" 2>&1 || status=$?
+else
+  { node --test better.test.ts guard.test.ts verify-rewrite.test.ts contract-audit.test.ts fabric-provider.test.ts && npm run eval; } > "$STAGE_DIR/.pre-commit.log" 2>&1 || status=$?
+fi
+
+if [ "$status" -ne 0 ]; then
+  printf '%s\n' "pre-commit failed on staged snapshot:" >&2
+  cat "$STAGE_DIR/.pre-commit.log" >&2
+  exit 1
+fi
+
+exit 0
