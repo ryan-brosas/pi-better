@@ -1830,18 +1830,65 @@ function checkShellWriteInvocation(inv: ShellInvocation): string | undefined {
 		}
 	}
 	if (bin === "sort") {
-		const safeValFlags = new Set(["-t", "--field-separator", "-k", "--key", "-S", "--buffer-size", "-T", "--temporary-directory"]);
+		const boolFlags = new Set([
+			"--ignore-leading-blanks",
+			"--dictionary-order",
+			"--ignore-case",
+			"--general-numeric-sort",
+			"--ignore-nonprinting",
+			"--month-sort",
+			"--human-numeric-sort",
+			"--numeric-sort",
+			"--random-sort",
+			"--reverse",
+			"--version-sort",
+			"--unique",
+			"--zero-terminated",
+			"--check",
+			"--check=diagnose-first",
+			"--check=quiet",
+			"--check=silent",
+			"--merge",
+			"--stable",
+			"--debug",
+			"--version",
+			"--help",
+		]);
+		const valueFlags = new Set([
+			"-t",
+			"--field-separator",
+			"-k",
+			"--key",
+			"-S",
+			"--buffer-size",
+			"-T",
+			"--temporary-directory",
+			"--parallel",
+			"--batch-size",
+			"--sort",
+			"--random-source",
+			"--files0-from",
+		]);
+		const inlineValRe =
+			/^(?:-[bdfgiMhnRrVuzCms]*[tkST].+|--(?:field-separator|key|buffer-size|temporary-directory|parallel|batch-size|sort|random-source|files0-from)=)/;
 		for (let i = 0; i < args.length; i++) {
 			const arg = args[i];
 			if (arg === "--" && !argDynamic[i] && !argSplitCapable[i]) break;
+			if (arg === "-") continue;
 			if (arg === "-o" || /^-[a-zA-Z]*o/.test(arg) || arg === "--output" || arg.startsWith("--output=")) return "sort -o";
+			if (arg === "--compress-program" || arg.startsWith("--compress-program=")) return "sort --compress-program";
 			if (argSplitCapable[i] && (argDynamic[i] || /^[?*[]/.test(arg))) return "sort -o";
-			if (!argDynamic[i] && !argSplitCapable[i] && safeValFlags.has(arg)) {
-				if (i + 1 >= args.length || argSplitCapable[i + 1]) return "sort -o";
-				i++;
-				continue;
+			if (arg.startsWith("-")) {
+				if (!argDynamic[i] && !argSplitCapable[i] && (boolFlags.has(arg) || /^-[bdfgiMhnRrVuzCms]+$/.test(arg))) continue;
+				if (!argDynamic[i] && !argSplitCapable[i] && (valueFlags.has(arg) || /^-[bdfgiMhnRrVuzCms]*[tkST]$/.test(arg))) {
+					if (i + 1 >= args.length || argSplitCapable[i + 1]) return "sort -o";
+					i++;
+					continue;
+				}
+				if (!argSplitCapable[i] && inlineValRe.test(arg)) continue;
+				return "sort";
 			}
-			if (argDynamic[i] && (arg.startsWith("$") || arg.startsWith("-"))) return "sort -o";
+			if (argDynamic[i] && arg.startsWith("$")) return "sort -o";
 		}
 	}
 	if (bin === "git") {
@@ -2071,34 +2118,140 @@ function checkShellWriteInvocation(inv: ShellInvocation): string | undefined {
 		return `${bin} ${sub}`;
 	}
 	if (bin === "curl") {
+		const boolFlags = new Set([
+			"--silent",
+			"--show-error",
+			"--location",
+			"--head",
+			"--include",
+			"--verbose",
+			"--fail",
+			"--fail-with-body",
+			"--insecure",
+			"--get",
+			"--http1.1",
+			"--http2",
+			"--ipv4",
+			"--ipv6",
+			"--compressed",
+			"--no-buffer",
+			"--globoff",
+			"--no-progress-meter",
+			"--version",
+			"--help",
+			"-V",
+			"-h",
+		]);
+		const valueFlags = new Set([
+			"-H",
+			"--header",
+			"-A",
+			"--user-agent",
+			"-e",
+			"--referer",
+			"-m",
+			"--max-time",
+			"--connect-timeout",
+			"--retry",
+			"--retry-delay",
+			"--retry-max-time",
+			"-r",
+			"--range",
+			"-b",
+			"--cookie",
+			"-u",
+			"--user",
+			"--url",
+			"--resolve",
+		]);
+		const inlineValRe =
+			/^(?:-[sSLIivfkG046n#]*[HAemrbu].+|--(?:header|user-agent|referer|max-time|connect-timeout|retry|retry-delay|retry-max-time|range|cookie|user|url|resolve)=)/;
 		for (let i = 0; i < args.length; i++) {
 			const arg = args[i];
 			if (arg === "--" && !argDynamic[i] && !argSplitCapable[i]) break;
 			if (argSplitCapable[i] && (argDynamic[i] || /^[?*[]/.test(arg))) return "curl write";
-			if (
-				/^-[a-zA-Z]*[oOTdFXcDK]/.test(arg) ||
-				/^--(?:output|remote-name|upload-file|data|form|request|json|cookie-jar|dump-header|trace|config|stderr|netrc-file|hsts|alt-svc|etag-save)(?:=|$)/.test(arg)
-			) {
+			if (arg === "-X" || arg === "--request") {
+				if (argDynamic[i] || argSplitCapable[i] || i + 1 >= args.length || argDynamic[i + 1] || argSplitCapable[i + 1]) return "curl write";
+				const method = args[i + 1].toUpperCase();
+				if (method !== "GET" && method !== "HEAD") return "curl write";
+				i++;
+				continue;
+			}
+			if (arg.startsWith("-X") || arg.startsWith("--request=")) {
+				if (argDynamic[i] || argSplitCapable[i]) return "curl write";
+				const method = (arg.startsWith("-X") ? arg.slice(2) : arg.slice("--request=".length)).toUpperCase();
+				if (method !== "GET" && method !== "HEAD") return "curl write";
+				continue;
+			}
+			if (arg.startsWith("-")) {
+				if (!argDynamic[i] && !argSplitCapable[i] && (boolFlags.has(arg) || /^-[sSLIivfkG046n#]+$/.test(arg))) continue;
+				if (!argDynamic[i] && !argSplitCapable[i] && (valueFlags.has(arg) || /^-[sSLIivfkG046n#]*[HAemrbu]$/.test(arg))) {
+					if (i + 1 >= args.length || argSplitCapable[i + 1]) return "curl write";
+					i++;
+					continue;
+				}
+				if (!argSplitCapable[i] && inlineValRe.test(arg)) continue;
 				return "curl write";
 			}
-			if (argDynamic[i] && (arg.startsWith("$") || arg.startsWith("-"))) return "curl write";
+			if (argDynamic[i] && arg.startsWith("$")) return "curl write";
 		}
 	}
 	if (bin === "wget") return "wget";
 	if (bin === "tar") {
+		if (isVersionOrHelpOnly(args) && argDynamic.every((d) => !d) && argSplitCapable.every((s) => !s)) return undefined;
+		const boolFlags = new Set([
+			"--list",
+			"--verbose",
+			"--gzip",
+			"--gunzip",
+			"--bzip2",
+			"--xz",
+			"--auto-compress",
+			"--zstd",
+			"--numeric-owner",
+			"--utc",
+			"--full-time",
+		]);
+		const valueFlags = new Set(["-f", "--file", "--exclude", "-C", "--directory"]);
+		const inlineValRe = /^(?:-[tvzjJa]*f.+|--(?:file|exclude|directory)=)/;
+		let sawList = false;
 		for (let i = 0; i < args.length; i++) {
 			const arg = args[i];
 			if (arg === "--" && !argDynamic[i] && !argSplitCapable[i]) break;
 			if (argSplitCapable[i] && (argDynamic[i] || /^[?*[]/.test(arg))) return "tar write";
-			if (argDynamic[i] && (arg.startsWith("$") || arg.startsWith("-"))) return "tar write";
-			if (
-				(i === 0 && /^[a-zA-Z]*[xcru]/.test(arg)) ||
-				/^-[^-]*[xcru]/.test(arg) ||
-				["--extract", "--create", "--append", "--update", "--get", "--delete", "--catenate", "--concatenate"].includes(arg)
-			) {
+			if (i === 0 && !arg.startsWith("-")) {
+				if (argDynamic[0] || argSplitCapable[0] || !/^[tvzjJa]*t[tvzjJa]*f?$/.test(arg)) return "tar write";
+				sawList = true;
+				if (arg.endsWith("f")) {
+					if (i + 1 >= args.length || argSplitCapable[i + 1]) return "tar write";
+					i++;
+				}
+				continue;
+			}
+			if (arg.startsWith("-")) {
+				if (!argDynamic[i] && !argSplitCapable[i] && boolFlags.has(arg)) {
+					if (arg === "--list") sawList = true;
+					continue;
+				}
+				if (!argDynamic[i] && !argSplitCapable[i] && /^-[tvzjJa]+$/.test(arg)) {
+					if (arg.includes("t")) sawList = true;
+					continue;
+				}
+				if (!argDynamic[i] && !argSplitCapable[i] && (valueFlags.has(arg) || /^-[tvzjJa]+f$/.test(arg))) {
+					if (arg.includes("t")) sawList = true;
+					if (i + 1 >= args.length || argSplitCapable[i + 1]) return "tar write";
+					i++;
+					continue;
+				}
+				if (!argSplitCapable[i] && inlineValRe.test(arg)) {
+					if (/^-[tvzjJa]*t[tvzjJa]*f.+/.test(arg)) sawList = true;
+					continue;
+				}
 				return "tar write";
 			}
+			if (argDynamic[i] && arg.startsWith("$")) return "tar write";
 		}
+		if (!sawList) return "tar write";
 	}
 	if (["unzip", "gunzip", "bzip2", "bunzip2", "xz", "unxz"].includes(bin)) return bin;
 	if (bin === "gzip") {
@@ -2106,7 +2259,13 @@ function checkShellWriteInvocation(inv: ShellInvocation): string | undefined {
 		return "gzip";
 	}
 	if (["node", "bun", "deno", "python", "python3", "ruby", "php", "perl", "lua", "osascript"].includes(bin)) {
-		if (args.length > 0 && args.every((arg) => ["--version", "-v", "-V", "--help", "-h"].includes(arg))) return undefined;
+		const allowLowerV = bin === "node" || bin === "bun" || bin === "deno" || bin === "php" || bin === "perl";
+		if (
+			args.length > 0 &&
+			args.every((arg, i) => !argDynamic[i] && !argSplitCapable[i] && (["--version", "-V", "--help", "-h"].includes(arg) || (allowLowerV && arg === "-v")))
+		) {
+			return undefined;
+		}
 		return bin;
 	}
 	if (bin === "env") {
