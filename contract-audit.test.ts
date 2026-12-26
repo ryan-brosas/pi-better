@@ -111,17 +111,43 @@ for (const action of ["agents.steer", "agents.ask", "agents.tell"]) {
 	}));
 }
 
-for (const action of ["agents.enqueue", "agents.schedule"]) {
-	test(`${action} distinguishes actor-turn from agent and prompt jobs`, () => withDirectory((cwd) => {
-		for (const kind of ["agent", "prompt", undefined]) {
-			finding(audit(cwd, { kind, payload: { message: "Continue the feature." } }, { action }), "missing_done_check");
-		}
-		const result = audit(cwd, { payload: { kind: "actor-turn", message: "Continue the feature." } }, { action });
-		assert.deepEqual(codes(result), []);
-		assert.equal(result.briefField, "payload.message");
-		finding(audit(cwd, { kind: "agent", payload: { kind: "actor-turn", message: "Continue." } }, { action }), "missing_done_check");
-	}));
-}
+test("agents.enqueue normalizes Fabric actor_turn jobs and inferred defaults", () => withDirectory((cwd) => {
+	// Explicit agent/prompt and omitted kind without actorId all default to requiring a done check.
+	for (const args of [
+		{ kind: "agent", task: "Continue the feature." },
+		{ kind: "prompt", prompt: "Continue the feature." },
+		{ prompt: "Continue the feature." },
+		{ kind: "agent", actorId: "w1", task: "Continue the feature." },
+		{ kind: "actor-turn", actorId: "w1", message: "Wrong hyphenated kind." },
+	]) {
+		finding(audit(cwd, args, { action: "agents.enqueue" }), "missing_done_check");
+	}
+	// Schema-valid explicit kind: "actor_turn" and Fabric's actorId-inferred actor_turn skip one-shot done checks.
+	const explicit = audit(cwd, { kind: "actor_turn", actorId: "w1", message: "Continue the feature." }, { action: "agents.enqueue" });
+	assert.deepEqual(codes(explicit), []);
+	assert.equal(explicit.briefField, "message");
+	const inferred = audit(cwd, { actorId: "w1", message: "Continue the feature." }, { action: "agents.enqueue" });
+	assert.deepEqual(codes(inferred), []);
+	assert.equal(inferred.briefField, "message");
+}));
+
+test("agents.schedule uses jobKind (not schedule trigger kind) for actor_turn vs prompt/agent jobs", () => withDirectory((cwd) => {
+	for (const args of [
+		{ name: "nightly", kind: "cron", cronExpr: "0 2 * * *", payload: { prompt: "Continue the feature." } },
+		{ name: "nightly", kind: "interval", intervalMs: 60_000, jobKind: "prompt", payload: { prompt: "Continue." } },
+		{ name: "nightly", kind: "once", runAt: 1_800_000_000_000, jobKind: "agent", payload: { task: "Continue." } },
+		{ name: "nightly", kind: "cron", cronExpr: "0 2 * * *", jobKind: "actor-turn", payload: { actorId: "w1", message: "Wrong hyphen." } },
+	]) {
+		finding(audit(cwd, args, { action: "agents.schedule" }), "missing_done_check");
+	}
+	const actorTurn = audit(
+		cwd,
+		{ name: "nightly", kind: "cron", cronExpr: "0 2 * * *", jobKind: "actor_turn", payload: { actorId: "w1", message: "Continue the feature." } },
+		{ action: "agents.schedule" },
+	);
+	assert.deepEqual(codes(actorTurn), []);
+	assert.equal(actorTurn.briefField, "payload.message");
+}));
 
 test("job extraction respects brief, cwd, and verification precedence", () => withDirectory((cwd) => {
 	mkdirSync(join(cwd, "nested"));
@@ -248,9 +274,13 @@ test("read-only prose requires a flag, but negation and writable roots are respe
 		finding(result, "readonly_prose_missing_flag");
 		assert.deepEqual(result.suggestedPatch, { readOnly: true });
 	}
-	for (const args of [{ readOnly: true }, { writableRoots: [] }, { writableRoots: ["src"] }]) {
+	for (const args of [{ readOnly: true }, { writableRoots: [] }]) {
 		assert.deepEqual(codes(audit(cwd, { task: "Read-only inspection. Verify the result.", ...args })), []);
 	}
+	// Non-empty writableRoots still grants write access, so it must NOT satisfy read-only prose.
+	const nonEmptyRoots = audit(cwd, { task: "Read-only inspection. Verify the result.", writableRoots: ["src"] });
+	finding(nonEmptyRoots, "readonly_prose_missing_flag");
+	assert.deepEqual(nonEmptyRoots.suggestedPatch, { readOnly: true });
 	assert.deepEqual(codes(audit(cwd, { task: "This is not read-only. Implement the feature; verify the result." })), []);
 	finding(audit(cwd, { task: "Read-only inspection. Verify the result." }, { action: "agents.enqueue" }), "readonly_prose_missing_flag");
 }));

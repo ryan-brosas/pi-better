@@ -83,7 +83,6 @@ test("the helper may only call read-only tools, including fabric_exec, fovea, co
 		"find",
 		"ls",
 		"bash",
-		"powershell",
 		"fabric_exec",
 		"fovea_sketch",
 		"fovea_focus",
@@ -97,6 +96,7 @@ test("the helper may only call read-only tools, including fabric_exec, fovea, co
 		assert.equal(helperToolBlock(tool, ["read", "bash", "fabric_exec"]), undefined);
 	}
 	assert.match(helperToolBlock("edit", ["read", "bash", "edit", "write"])!.reason, /edit is off\. Use read, bash\.$/);
+	assert.equal(helperToolBlock("powershell", ["read", "bash", "powershell"], { command: "Get-ChildItem" })?.block, true);
 	assert.equal(helperToolBlock("custom_mutator", ["read", "bash"])?.block, true);
 	assert.equal(helperToolBlock("openai_image", ["read", "fabric_exec"])?.block, true);
 });

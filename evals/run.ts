@@ -95,6 +95,12 @@ check("guard red-team: blocks JS aliasing, destructuring, reflection, codemode, 
 		`await better.deepen({ prompt: "x" });`,
 		`await better.check_brief({ brief: "x" });`,
 		`await tools.call({ ref: "better.check_brief", args: {} });`,
+		`await agents.export({ id: "a1" });`,
+		`await state.verify({});`,
+		`await state.checkGoal({});`,
+		`await pi.powershell({ command: "Get-ChildItem" });`,
+		`await tools.call({ ref: "tasks.list", ref: "pi.write" });`,
+		`await tools.call({ ref: "tasks.list", ...override });`,
 	];
 	for (const snippet of mustBlockJs) {
 		assert.ok(fabricExecWriteBlock(snippet), `must block JS: ${snippet}`);
@@ -116,6 +122,10 @@ check("guard red-team: blocks JS aliasing, destructuring, reflection, codemode, 
 		`npm install lodash`,
 		`node -e 'process.exit(0)'`,
 		`eval 'echo hi'`,
+		`if true; then rm /tmp/x; fi`,
+		`bash script.sh`,
+		`echo hi 2>&1file`,
+		`pwsh -Command "Remove-Item a"`,
 		`reflex post "done" --kind review`,
 		`reflex feed`,
 		`reflex lane new alg-a --repo ~/repo`,
@@ -268,8 +278,8 @@ check("delegation contract audit & action-policy hook: paired good/bad fixtures 
 		assert.equal(hook(policyCall("agents.handoff", { model: "m", task: "Continue editing `src/app.ts`." })), undefined);
 		assert.equal(hook(policyCall("agents.create", { instructions: "Reviewer persona for `src/app.ts`." })), undefined);
 		assert.equal(hook(policyCall("agents.setInstructions", { actor: "a", instructions: "Focus on `src/app.ts`." })), undefined);
-		assert.equal(hook(policyCall("agents.enqueue", { kind: "actor-turn", task: "Discuss `src/app.ts`." })), undefined);
-		assert.equal(hook(policyCall("agents.schedule", { task: "Audit `src/app.ts` and run `npm test`." })), undefined);
+		assert.equal(hook(policyCall("agents.enqueue", { kind: "actor_turn", actorId: "w1", message: "Discuss `src/app.ts`." })), undefined);
+		assert.equal(hook(policyCall("agents.schedule", { name: "audit", kind: "cron", cronExpr: "0 2 * * *", payload: { prompt: "Audit `src/app.ts` and run `npm test`." } })), undefined);
 		assert.equal(hook(policyCall("agents.steer", { actor: "a", message: "Inspect `src/app.ts`." })), undefined);
 		assert.equal(hook(policyCall("agents.ask", { actor: "a", prompt: "Explain `src/app.ts`." })), undefined);
 		assert.equal(hook(policyCall("agents.tell", { actor: "a", message: "Note `src/app.ts`." })), undefined);

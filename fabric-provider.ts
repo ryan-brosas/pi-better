@@ -754,10 +754,13 @@ function collectBriefFailureReasons(
 ): string[] {
 	const failureReasons = [...verification.warnings];
 	if (!contractAudit) return failureReasons;
+	const seen = new Set(failureReasons);
 	for (const finding of contractAudit.findings) {
 		if (finding.severity !== "error") continue;
-		if (finding.code === "missing_paths" || finding.code === "missing_done_check") continue;
-		failureReasons.push(`${finding.code}: ${finding.message}`);
+		const reason = `${finding.code}: ${finding.message}`;
+		if (seen.has(reason)) continue;
+		seen.add(reason);
+		failureReasons.push(reason);
 	}
 	return failureReasons;
 }

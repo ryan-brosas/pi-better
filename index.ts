@@ -397,6 +397,7 @@ function handOver(pi: ExtensionAPI, ctx: ExtensionContext, prompt: string, poste
 }
 
 export default function (pi: ExtensionAPI) {
+	const isHelperProcess = process.env[HELPER_ENV] === "1";
 	const helper = () => readFileSync(new URL("./helper.md", import.meta.url), "utf8");
 	const briefCheck = () => readFileSync(new URL("./brief.md", import.meta.url), "utf8");
 	const resolvePromptTemplate = (raw: string) =>
@@ -451,7 +452,7 @@ export default function (pi: ExtensionAPI) {
 		}
 	};
 
-	if (process.env[HELPER_ENV]) {
+	if (isHelperProcess) {
 		// Layer 1 (Pi Fabric host policy, one-shot sealed on the short-lived helper subprocess) + Layer 2 (tool_call guard).
 		let hostPolicySealed = false;
 		let truncationRecorded = false;
@@ -736,7 +737,7 @@ export default function (pi: ExtensionAPI) {
 		lastSessionCtx = undefined;
 		briefRuns.abort(SHUTDOWN);
 		providerRuns.abort(SHUTDOWN);
-		if (!process.env[HELPER_ENV]) {
+		if (!isHelperProcess) {
 			const events = (pi as { events?: { emit?: (channel: string, data: unknown) => void } }).events;
 			events?.emit?.(FABRIC_PROVIDER_WITHDRAW_EVENT, { name: BETTER_PROVIDER_NAME });
 			unsubscribeDiscover?.();
@@ -862,7 +863,7 @@ export default function (pi: ExtensionAPI) {
 	const briefCompletions = (prefix: string) =>
 		templateCompletions(pi, prefix, { value: "", label: "<brief | /template>", description: "Brief for a Fabric actor or Herdr spawn, or /template, to verify against the repo." });
 
-	if (!process.env[HELPER_ENV]) {
+	if (!isHelperProcess) {
 		// Opt-in auto-trigger for prompt templates carrying `better: boomerang | background | true | brief` in frontmatter.
 		pi.on("input", async (event, ctx) => {
 			if (event.source === "extension") return { action: "continue" };

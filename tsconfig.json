@@ -10,17 +10,21 @@
     "allowImportingTsExtensions": true,
     "types": ["node"],
     "typeRoots": [
+      "./node_modules/@types",
       "/home/utopia/.bun/install/global/node_modules/@types",
-      "/opt/homebrew/lib/node_modules/@earendil-works/pi-coding-agent/node_modules/@types"
+      "/opt/homebrew/lib/node_modules/@earendil-works/pi-coding-agent/node_modules/@types",
+      "/usr/local/lib/node_modules/@earendil-works/pi-coding-agent/node_modules/@types"
     ],
     "paths": {
       "@earendil-works/pi-coding-agent": [
         "/home/utopia/.bun/install/global/node_modules/@earendil-works/pi-coding-agent/dist/index.d.ts",
-        "/opt/homebrew/lib/node_modules/@earendil-works/pi-coding-agent/dist/index.d.ts"
+        "/opt/homebrew/lib/node_modules/@earendil-works/pi-coding-agent/dist/index.d.ts",
+        "/usr/local/lib/node_modules/@earendil-works/pi-coding-agent/dist/index.d.ts"
       ],
       "@earendil-works/*": [
         "/home/utopia/.bun/install/global/node_modules/@earendil-works/*/dist/index.d.ts",
-        "/opt/homebrew/lib/node_modules/@earendil-works/pi-coding-agent/node_modules/@earendil-works/*/dist/index.d.ts"
+        "/opt/homebrew/lib/node_modules/@earendil-works/pi-coding-agent/node_modules/@earendil-works/*/dist/index.d.ts",
+        "/usr/local/lib/node_modules/@earendil-works/pi-coding-agent/node_modules/@earendil-works/*/dist/index.d.ts"
       ]
     }
   },

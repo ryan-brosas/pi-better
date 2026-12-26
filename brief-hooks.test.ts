@@ -648,6 +648,45 @@ test("gateActorBriefs warns when Pi Fabric declines or leaves action-policy regi
 	}
 });
 
+test("only exact PI_BETTER_HELPER=1 enters helper mode and emits host policy; shutdown stays consistent", () => {
+	const prev = process.env.PI_BETTER_HELPER;
+	try {
+		for (const value of [undefined, "", "0", "false"]) {
+			if (value === undefined) delete process.env.PI_BETTER_HELPER;
+			else process.env.PI_BETTER_HELPER = value;
+			const loaded = load(["read", "bash", "fabric_exec"]);
+			assert.equal(
+				loaded.emittedEvents.filter((e) => e.channel === "pi-fabric:host-policy:v1").length,
+				0,
+				`value ${JSON.stringify(value)} must not emit host policy`,
+			);
+			assert.equal(
+				loaded.emittedEvents.filter((e) => e.channel === "pi-fabric:provider:register:v1").length,
+				1,
+				`value ${JSON.stringify(value)} must register better provider`,
+			);
+			loaded.handlers.session_shutdown?.({}, { ui: { setWidget() {} } });
+			assert.equal(
+				loaded.emittedEvents.filter((e) => e.channel === "pi-fabric:provider:withdraw:v1").length,
+				1,
+				`value ${JSON.stringify(value)} must withdraw better provider on shutdown`,
+			);
+		}
+
+		process.env.PI_BETTER_HELPER = "1";
+		const helperLoaded = load(["read", "bash", "fabric_exec"]);
+		assert.equal(helperLoaded.emittedEvents.filter((e) => e.channel === "pi-fabric:host-policy:v1").length, 1);
+		assert.equal(helperLoaded.emittedEvents.filter((e) => e.channel === "pi-fabric:provider:register:v1").length, 0);
+		// Even if PI_BETTER_HELPER is mutated after load, shutdown must honor the captured helper mode.
+		delete process.env.PI_BETTER_HELPER;
+		helperLoaded.handlers.session_shutdown?.({}, { ui: { setWidget() {} } });
+		assert.equal(helperLoaded.emittedEvents.filter((e) => e.channel === "pi-fabric:provider:withdraw:v1").length, 0);
+	} finally {
+		if (prev === undefined) delete process.env.PI_BETTER_HELPER;
+		else process.env.PI_BETTER_HELPER = prev;
+	}
+});
+
 test("helper subprocess logs hostPolicyTruncated entry when deniedTools exceed MAX_HOST_POLICY_NAMES without altering v1 wire shape", () => {
 	const prev = process.env.PI_BETTER_HELPER;
 	try {

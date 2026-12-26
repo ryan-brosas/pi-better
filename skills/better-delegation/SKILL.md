@@ -28,7 +28,7 @@ Use the exact `better.*` provider actions below inside `fabric_exec` or `codemod
    - `agents.spawn` / `agents.run` (one-shot): include a runnable verification command in the brief or pass `verify` (`string`, `{ command }`, or `true`/`{}` in a repo with an inferable command). When editing existing tests with `verify`, set `verify.protectTests: false` or run test verification outside the coding pipeline.
    - `agents.handoff`: stays in the shared workspace; never pass `worktree: true`.
    - `agents.create` / `agents.setInstructions` (persistent persona): does not require a one-shot done check.
-   - `agents.enqueue` / `agents.schedule` (durable job): requires a done check unless `kind: "actor-turn"`.
+   - `agents.enqueue` / `agents.schedule` (durable job): requires a done check unless the job kind is `"actor_turn"` (`kind: "actor_turn"` or inferred from `actorId` on `enqueue`; `jobKind: "actor_turn"` on `schedule`).
    - `agents.steer` / `agents.ask` / `agents.tell` (actor message): checked only for `/better ` markers and missing repo paths.
 
 ## Optional Automatic Gate

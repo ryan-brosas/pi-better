@@ -261,16 +261,26 @@ function resolveEffectiveCwd(
 	return { effectiveCwd, invalidCwd };
 }
 
+function resolveJobKind(action: string, args: Record<string, unknown>): string | undefined {
+	if (action === "agents.enqueue") {
+		return firstString(args.kind) ?? (firstString(args.actorId) ? "actor_turn" : "prompt");
+	}
+	if (action === "agents.schedule") {
+		return firstString(args.jobKind) ?? "prompt";
+	}
+	return undefined;
+}
+
 function resolveAuditTarget(input: DelegationAuditInput, add: AddFinding): ResolvedAuditTarget {
 	const args = input.args;
 	const spec = ACTION_SPECS[input.action as DelegationAction];
 	const actionClass = spec.actionClass;
 	const payload = actionClass === "job" && isPlainObject(args.payload) ? args.payload : undefined;
-	const jobKind = actionClass === "job" ? firstString(args.kind, payload?.kind) : undefined;
+	const jobKind = actionClass === "job" ? resolveJobKind(input.action, args) : undefined;
 	const { brief, briefField } = resolveBriefField(spec, args, payload);
 	const explicitCwd = actionClass === "message" ? undefined : actionClass === "job" ? args.cwd ?? payload?.cwd : args.cwd;
 	const verify = actionClass === "one_shot" || actionClass === "job" ? args.verify ?? payload?.verify : undefined;
-	const requiresDoneCheck = actionClass === "one_shot" || (actionClass === "job" && jobKind !== "actor-turn");
+	const requiresDoneCheck = actionClass === "one_shot" || (actionClass === "job" && jobKind !== "actor_turn");
 	const { effectiveCwd, invalidCwd } = resolveEffectiveCwd(input.cwd, explicitCwd, add);
 
 	let verification: RewriteVerification | undefined;
@@ -406,8 +416,10 @@ function auditAuthorityContract(
 ): void {
 	const readOnlyProse = explicitlyReadOnly(brief);
 	const scopedClass = target.actionClass === "one_shot" || target.actionClass === "job";
-	if (scopedClass && readOnlyProse && args.readOnly !== true && !Array.isArray(args.writableRoots)) {
-		add("readonly_prose_missing_flag", "error", "readOnly", "Brief mandates read-only work, but no structural readOnly or writableRoots restriction is set.");
+	const hasReadOnlyRestriction =
+		args.readOnly === true || (Array.isArray(args.writableRoots) && args.writableRoots.length === 0);
+	if (scopedClass && readOnlyProse && !hasReadOnlyRestriction) {
+		add("readonly_prose_missing_flag", "error", "readOnly", "Brief mandates read-only work, but no structural readOnly or empty writableRoots restriction is set.");
 		suggestedPatch.readOnly = true;
 	}
 	const hasFileEdit = edits.some(

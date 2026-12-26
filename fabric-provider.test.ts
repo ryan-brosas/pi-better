@@ -269,6 +269,22 @@ test("better.check_brief with optional request returns contractAudit and suggest
 			/readonly_prose_missing_flag/,
 		);
 
+		// Finding 7: failOnWarnings must still fail when request.args.cwd lacks a path that exists in helper cwd.
+		mkdirSync(join(dir, "other-pkg"), { recursive: true });
+		nextImproved = "Fix `src/a.ts` and run `npm test`.";
+		await assert.rejects(
+			provider.invoke(
+				"check_brief",
+				{
+					brief: "fix a.ts",
+					failOnWarnings: true,
+					request: { action: "agents.spawn", args: { cwd: "other-pkg" } },
+				},
+				context({ cwd: dir }),
+			),
+			/missing_paths:.*src\/a\.ts/,
+		);
+
 		// Nested payload args for agents.enqueue are cloned rather than mutated.
 		nextImproved = "Only edit `src/a.ts` and run `npm test`.";
 		const frozenPayload = Object.freeze({ prompt: "old" });
@@ -812,9 +828,29 @@ test("better action policy hook gates actor briefs across all 10 actions only wh
 		assert.equal(hook(policyInput("agents.create", { instructions: "You are a reviewer focused on `src/a.ts`." })), undefined);
 		assert.equal(hook(policyInput("agents.setInstructions", { actor: "w1", instructions: "Focus on `src/a.ts`." })), undefined);
 		assert.equal(hook(policyInput("agents.enqueue", { prompt: "Fix `src/a.ts` and run `npm test`." })), undefined);
-		assert.equal(hook(policyInput("agents.enqueue", { kind: "actor-turn", task: "Reply about `src/a.ts`." })), undefined);
+		assert.equal(hook(policyInput("agents.enqueue", { kind: "actor_turn", actorId: "w1", message: "Reply about `src/a.ts`." })), undefined);
+		assert.equal(hook(policyInput("agents.enqueue", { actorId: "w1", message: "Reply about `src/a.ts`." })), undefined);
 		assert.equal(
-			hook(policyInput("agents.schedule", { payload: { message: "Fix `src/a.ts` and run `npm test`." } })),
+			hook(
+				policyInput("agents.schedule", {
+					name: "nightly",
+					kind: "cron",
+					cronExpr: "0 2 * * *",
+					jobKind: "actor_turn",
+					payload: { actorId: "w1", message: "Check `src/a.ts`." },
+				}),
+			),
+			undefined,
+		);
+		assert.equal(
+			hook(
+				policyInput("agents.schedule", {
+					name: "nightly",
+					kind: "cron",
+					cronExpr: "0 2 * * *",
+					payload: { prompt: "Fix `src/a.ts` and run `npm test`." },
+				}),
+			),
 			undefined,
 		);
 		assert.equal(hook(policyInput("agents.steer", { actor: "w1", message: "Inspect `src/a.ts` next." })), undefined);

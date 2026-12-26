@@ -18,16 +18,20 @@ import {
 const mutatingRefs = [
 	"pi.edit",
 	"pi.write",
+	"pi.powershell",
 	"extensions.openai_image",
 	"extensions.codemode",
 	"agents.spawn",
 	"agents.run",
 	"agents.handoff",
 	"agents.merge",
+	"agents.export",
 	"mesh.put",
 	"mesh.grant",
 	"state.transition",
 	"state.goal",
+	"state.verify",
+	"state.checkGoal",
 	"tasks.stop",
 	"sessions.open",
 	"sessions.write",
@@ -58,7 +62,7 @@ test("FabricHostPolicyV1 denies every active non-helper tool and allows only rea
 	const policy = FabricHostPolicyV1(activeTools);
 	assert.equal(policy.owner, "pi-better");
 	assert.match(policy.reason, /read/);
-	assert.deepEqual(policy.deniedTools, ["agy_bash", "agy_edit", "agy_tool", "agy_write", "apply_patch", "custom_mutator", "edit", "openai_image", "write"]);
+	assert.deepEqual(policy.deniedTools, ["agy_bash", "agy_edit", "agy_tool", "agy_write", "apply_patch", "custom_mutator", "edit", "openai_image", "powershell", "write"]);
 	for (const tool of HELPER_TOOLS) assert.equal(policy.deniedTools.includes(tool), false, `${tool} must stay available`);
 	assert.ok(policy.deniedTools.length <= 256, "deniedTools stays within Pi Fabric host-policy limit");
 
@@ -92,7 +96,6 @@ test("isReadOnlyFabricRef default-denies mutating or unknown refs across Fabric 
 		"pi.find",
 		"pi.ls",
 		"pi.bash",
-		"pi.powershell",
 		"extensions.fovea_focus",
 		"extensions.contour_review",
 		"extensions.web_search",
@@ -144,6 +147,7 @@ test("the helper may only call read-only tools and never drops its full active t
 	assert.equal(helperToolBlock("codemode", ["read", "codemode"], { code: 'await pi.read("a.ts")' }), undefined);
 	assert.equal(helperToolBlock("codemode", ["read", "codemode"], { code: 'await pi.write({ path: "a.ts", text: "x" })' })?.block, true);
 	// The helper keeps the chat's tools; the guard refuses mutating calls instead of narrowing the tool list.
+	assert.equal(helperToolBlock("powershell", ["read", "bash", "powershell"], { command: "Get-ChildItem" })?.block, true);
 	assert.deepEqual([...HELPER_TOOLS].sort(), [
 		"bash",
 		"codemode",
@@ -157,7 +161,6 @@ test("the helper may only call read-only tools and never drops its full active t
 		"grep",
 		"ls",
 		"openai_websearch",
-		"powershell",
 		"read",
 		"web_fetch",
 		"web_search",
@@ -364,6 +367,9 @@ test("shellWriteBlock allows read-only shell inspection and blocks writes, redir
 		"find . -name '*.ts' -maxdepth 2",
 		"node --version && python3 --version",
 		"echo 'a > b' && printf ok 2>&1",
+		"printf ok >&2 && git status 2>&- | head -n 5",
+		"bash -c 'git status' && sh -ec 'git log -1' && bash --version",
+		"find . \\( -name '*.ts' -o -name '*.js' \\)",
 		"git status --short 2>/dev/null",
 		"git worktree list",
 		"gh pr view 21 --json title",
@@ -417,7 +423,40 @@ test("shellWriteBlock allows read-only shell inspection and blocks writes, redir
 		["echo `touch /tmp/x`", /^touch$/],
 		["eval 'rm /tmp/x'", /^rm$/],
 		["xargs rm", /^rm$/],
+		["xargs --max-args 1 rm", /^rm$/],
 		["source ./script.sh", /source/],
+		["env -S 'rm /tmp/x'", /env -S/],
+		// Finding 3: compound grammar, non--c shell invocations, here-docs, variable commands, and PowerShell/non-POSIX shells.
+		["if true; then rm /tmp/x; fi", /compound syntax/],
+		["for f in a; do rm \"$f\"; done", /compound syntax/],
+		["while true; do rm /tmp/x; done", /compound syntax/],
+		["until false; do rm /tmp/x; done", /compound syntax/],
+		["case x in x) rm /tmp/x;; esac", /subshell|compound syntax/],
+		["{ rm /tmp/x; }", /compound syntax/],
+		["(rm /tmp/x)", /^rm$/],
+		["(echo hi)", /subshell/],
+		["f() { rm /tmp/x; }; f", /subshell/],
+		["bash script.sh", /^bash$/],
+		["sh -s", /^sh$/],
+		['echo "rm /tmp/x" | sh', /^sh$/],
+		["bash -ce 'rm /tmp/x'", /^bash$/],
+		["bash -c 'echo $1' _ 'rm /tmp/x'", /^bash$/],
+		["bash --rcfile /tmp/rc -c 'echo ok'", /^bash$/],
+		["bash <<< 'rm /tmp/x'", /here-doc/],
+		["sh <<EOF\nrm /tmp/x\nEOF", /here-doc/],
+		['pwsh -Command "Get-ChildItem"', /^pwsh$/],
+		['powershell -Command "Remove-Item a"', /^powershell$/],
+		['fish -c "rm /tmp/x"', /^fish$/],
+		['csh -c "rm /tmp/x"', /^csh$/],
+		["cmd /c del a", /^cmd$/],
+		["$CMD /tmp/x", /variable command/],
+		// Finding 4: redirection target must be a complete fd descriptor, not a numeric prefix of a filename.
+		["echo hi >&1file", /redirection/],
+		["echo hi 2>&1file", /redirection/],
+		["echo hi >&2.txt", /redirection/],
+		["echo hi 2>&-out", /redirection/],
+		['echo hi >&1"file"', /redirection/],
+		["echo hi >&1'file'", /redirection/],
 	];
 	for (const [cmd, expected] of blocked) {
 		assert.match(shellWriteBlock(cmd) ?? "", expected, `expected shell write blocked for: ${cmd}`);
@@ -440,6 +479,8 @@ test("fabricExecWriteBlock allows read-only calls and string mentions, and block
 		return { a, b, c, d, e, f, g, h, ok: re.test(b) };`,
 		`await tools.call({ args: { note: "${"x".repeat(300)}" }, ref: "tasks.list" })`,
 		`await tools.call({ ref: "pi.bash", args: { cmd: "hc --json ls && herdr-app status" } })`,
+		`await tools.call({ ref: "tasks.list", args: { ref: "nested" } })`,
+		`await tools.call({ ref: "tasks.list", })`,
 		`await pi.bash({ cmd: "echo 'rm -rf /' && printf ok 2>&1" })`,
 		`const { read, grep } = pi; await read("a.ts"); await grep("foo", "src");`,
 		`const state = await pi.read("a.ts"); return { state, tools: 1 };`,
@@ -490,6 +531,22 @@ test("fabricExecWriteBlock allows read-only calls and string mentions, and block
 		[`await pi.bash({ cmd: "echo hi > /tmp/x" })`, /redirection/],
 		[`await pi.bash({ cmd: "rm -rf /tmp/x" })`, /rm inside fabric_exec is off/],
 		[`await pi.bash({ cmd: "sh -c 'hc file write /tmp/x'" })`, /hc file write/],
+		// Finding 1: mutating Fabric actions rejected at Layer 2.
+		[`await agents.export({ id: "a1" })`, /agents\.export/],
+		[`await state.verify({})`, /state\.verify/],
+		[`await state.checkGoal({})`, /state\.checkGoal/],
+		[`await tools.call({ ref: "agents.export", args: {} })`, /tools\.call\(agents\.export\)/],
+		[`await tools.call({ ref: "state.verify", args: {} })`, /tools\.call\(state\.verify\)/],
+		[`await tools.call({ ref: "state.checkGoal", args: {} })`, /tools\.call\(state\.checkGoal\)/],
+		[`await pi.powershell({ command: "Get-ChildItem" })`, /pi\.powershell/],
+		// Finding 2: ambiguous tools.call argument objects (duplicate ref, spread, computed key, getter, extra args).
+		[`await tools.call({ ref: "tasks.list", ref: "pi.write" })`, /dynamic ref/],
+		[`await tools.call({ ref: "tasks.list", ...override })`, /dynamic ref/],
+		[`await tools.call({ ...override, ref: "tasks.list" })`, /dynamic ref/],
+		[`await tools.call({ ref: "tasks.list", ["re" + "f"]: "pi.write" })`, /dynamic ref/],
+		[`await tools.call({ ref: "tasks.list", ["ref"]: "pi.write" })`, /dynamic ref/],
+		[`await tools.call({ ref: "tasks.list", get ref() { return "pi.write"; } })`, /dynamic ref/],
+		[`await tools.call({ ref: "tasks.list" }, extra)`, /dynamic ref/],
 	];
 	for (const [code, re] of blockedSnippets) {
 		assert.match(fabricExecWriteBlock(code) ?? "", re, `expected block for: ${code}`);

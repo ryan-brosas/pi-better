@@ -7,7 +7,6 @@ export const HELPER_TOOLS = [
 	"find",
 	"ls",
 	"bash",
-	"powershell",
 	"fabric_exec",
 	"codemode",
 	"fovea_sketch",
@@ -24,7 +23,7 @@ const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "ma
 
 // Default-deny read-only allowlists grounded in live `tools.list()` across all 19 Pi Fabric providers.
 const FABRIC_READONLY_METHODS: Readonly<Record<string, ReadonlySet<string>>> = {
-	pi: new Set(["read", "grep", "find", "ls", "bash", "powershell"]),
+	pi: new Set(["read", "grep", "find", "ls", "bash"]),
 	extensions: new Set([
 		"fovea_sketch",
 		"fovea_focus",
@@ -62,14 +61,13 @@ const FABRIC_READONLY_METHODS: Readonly<Record<string, ReadonlySet<string>>> = {
 		"actorStatus",
 		"actors",
 		"messages",
-		"export",
 		"log",
 		"jobs",
 		"job",
 		"schedules",
 	]),
 	mesh: new Set(["self", "scheduled", "grants", "read", "members", "get", "list"]),
-	state: new Set(["get", "history", "complexity", "verify", "checkGoal"]),
+	state: new Set(["get", "history", "complexity"]),
 	tasks: new Set(["list", "get", "wait", "read", "watch", "external"]),
 	sessions: new Set(["read", "status", "wait", "events", "list"]),
 	jev: new Set(["decisionProviders", "models", "status", "wait", "join"]),
@@ -201,6 +199,7 @@ const AGY_MUTATING_TOOLS = new Set(["agy_bash", "agy_write", "agy_edit", "agy_to
 const DEFAULT_NON_HELPER_TOOLS = [
 	"edit",
 	"write",
+	"powershell",
 	"codemode",
 	"openai_image",
 	"apply_patch",
@@ -516,10 +515,37 @@ function inspectToolsCallArgs(argTokens: readonly JsToken[]): { ref?: string; dy
 	if (argTokens[0].kind !== "punct" || argTokens[0].value !== "{") return { dynamic: true };
 	const close = findMatchingClose(argTokens, 0, "{", "}");
 	if (close < 0) return { dynamic: true };
+	const trailing = argTokens.slice(close + 1);
+	if (trailing.length > 1 || (trailing.length === 1 && (trailing[0].kind !== "punct" || trailing[0].value !== ","))) {
+		return { dynamic: true };
+	}
 
 	let depth = 0;
+	let expectProp = true;
+	let foundRef: string | undefined;
 	for (let i = 1; i < close; i++) {
 		const t = argTokens[i];
+		if (depth === 0 && expectProp) {
+			// Spread (`...`), computed keys (`[expr]`), and getters/setters can override `ref` dynamically.
+			if (t.kind === "punct" && (t.value === "." || t.value === "[")) return { dynamic: true };
+			if (t.kind === "ident" && (t.value === "get" || t.value === "set")) {
+				const next = argTokens[i + 1];
+				if (next && !(next.kind === "punct" && (next.value === ":" || next.value === ","))) return { dynamic: true };
+			}
+			expectProp = false;
+			if ((t.kind === "ident" || t.kind === "string") && t.value === "ref") {
+				if (foundRef !== undefined) return { dynamic: true };
+				const colon = argTokens[i + 1];
+				if (colon?.kind !== "punct" || colon.value !== ":") return { dynamic: true };
+				const val = argTokens[i + 2];
+				const afterVal = argTokens[i + 3];
+				const endsCleanly = i + 3 === close || (afterVal?.kind === "punct" && afterVal.value === ",");
+				if (val?.kind !== "string" || !endsCleanly) return { dynamic: true };
+				foundRef = val.value;
+				i += 2;
+				continue;
+			}
+		}
 		if (t.kind === "punct" && (t.value === "{" || t.value === "[" || t.value === "(")) {
 			depth++;
 			continue;
@@ -528,21 +554,11 @@ function inspectToolsCallArgs(argTokens: readonly JsToken[]): { ref?: string; dy
 			depth--;
 			continue;
 		}
-		if (depth !== 0) continue;
-		const isRefKey = (t.kind === "ident" || t.kind === "string") && t.value === "ref";
-		const prev = argTokens[i - 1];
-		const atPropStart = i === 1 || (prev.kind === "punct" && prev.value === ",");
-		if (!isRefKey || !atPropStart) continue;
-
-		const colon = argTokens[i + 1];
-		if (colon?.kind !== "punct" || colon.value !== ":") return { dynamic: true }; // shorthand `{ ref }` is dynamic
-		const val = argTokens[i + 2];
-		const afterVal = argTokens[i + 3];
-		const endsCleanly = !afterVal || (afterVal.kind === "punct" && (afterVal.value === "," || afterVal.value === "}"));
-		if (val?.kind === "string" && endsCleanly) return { ref: val.value };
-		return { dynamic: true };
+		if (depth === 0 && t.kind === "punct" && t.value === ",") {
+			expectProp = true;
+		}
 	}
-	return { dynamic: true };
+	return foundRef !== undefined ? { ref: foundRef } : { dynamic: true };
 }
 
 function extractInlineShellArgs(argTokens: readonly JsToken[]): { literals: string[]; hasDynamic: boolean } {
@@ -662,10 +678,18 @@ function parseShellInvocation(segment: string): { bin: string; args: string[] } 
 			continue;
 		}
 		if (tok === "env") {
-			idx++;
-			while (idx < tokens.length && (tokens[idx].startsWith("-") || /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[idx]))) {
-				idx += (tokens[idx] === "-u" || tokens[idx] === "-C") && idx + 1 < tokens.length ? 2 : 1;
+			let j = idx + 1;
+			let splitString = false;
+			while (j < tokens.length && (tokens[j].startsWith("-") || /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[j]))) {
+				const arg = tokens[j];
+				if (arg === "-S" || arg.startsWith("-S") || arg === "--split-string" || arg.startsWith("--split-string=")) {
+					splitString = true;
+					break;
+				}
+				j += (arg === "-u" || arg === "-C") && j + 1 < tokens.length ? 2 : 1;
 			}
+			if (splitString) break;
+			idx = j;
 			continue;
 		}
 		if (tok === "timeout") {
@@ -676,7 +700,7 @@ function parseShellInvocation(segment: string): { bin: string; args: string[] } 
 			if (idx < tokens.length) idx++; // duration
 			continue;
 		}
-		if (tok === "nohup" || tok === "command" || tok === "exec" || tok === "builtin" || tok === "time" || tok === "!" || tok === "{") {
+		if (tok === "nohup" || tok === "command" || tok === "exec" || tok === "builtin" || tok === "time" || tok === "!") {
 			idx++;
 			while (tok === "time" && idx < tokens.length && tokens[idx].startsWith("-")) idx++;
 			continue;
@@ -863,15 +887,80 @@ function nestedShellCommands(command: string): string[] {
 	return nested;
 }
 
+const POSIX_SHELL_BINS = new Set(["sh", "bash", "zsh", "dash", "ksh"]);
+const BLOCKED_SHELL_BINS = new Set(["ash", "mksh", "csh", "tcsh", "fish", "pwsh", "powershell", "powershell.exe", "cmd.exe"]);
+const SHELL_COMPOUND_KEYWORDS = new Set([
+	"if",
+	"then",
+	"elif",
+	"else",
+	"fi",
+	"for",
+	"select",
+	"while",
+	"until",
+	"do",
+	"done",
+	"case",
+	"esac",
+	"in",
+	"function",
+	"coproc",
+	"{",
+	"}",
+	"[[",
+	"]]",
+	"((",
+]);
+const XARGS_VALUE_FLAGS = new Set([
+	"-I",
+	"-n",
+	"-P",
+	"-L",
+	"-s",
+	"-d",
+	"-a",
+	"-E",
+	"--replace",
+	"--max-args",
+	"--max-procs",
+	"--max-lines",
+	"--max-chars",
+	"--delimiter",
+	"--arg-file",
+	"--eof",
+]);
+
+function extractPosixShellScript(args: readonly string[]): string | undefined {
+	let i = 0;
+	while (i < args.length) {
+		const arg = args[i];
+		if (/^-[euxlp]+$/.test(arg)) {
+			i++;
+			continue;
+		}
+		if (/^-[euxlp]*c$/.test(arg)) {
+			if (i + 1 === args.length - 1 && args[i + 1].length > 0) return args[i + 1];
+			return undefined;
+		}
+		return undefined;
+	}
+	return undefined;
+}
+
+function isVersionOrHelpOnly(args: readonly string[]): boolean {
+	return args.length > 0 && args.every((arg) => arg === "--version" || arg === "--help" || arg === "-h");
+}
+
 function shellControlInvocation(inv: { bin: string; args: string[] }): string | undefined {
 	if (inv.bin === "hc") return checkHcInvocation(inv.args);
 	if (inv.bin === "herdr-app") return checkHerdrAppInvocation(inv.args);
 	if (inv.bin === "reflex") return checkReflexInvocation(inv.args);
 	if (inv.bin === "ovnfs") return checkOvnfsInvocation(inv.args);
 	if (inv.bin === "supercomputer") return checkSupercomputerInvocation(inv.args);
-	if (inv.bin === "sh" || inv.bin === "bash" || inv.bin === "zsh" || inv.bin === "dash" || inv.bin === "ksh") {
-		const cIdx = inv.args.findIndex((arg) => /^-[a-zA-Z]*c$/.test(arg));
-		if (cIdx >= 0 && inv.args[cIdx + 1]) return shellMutatingCommand(inv.args[cIdx + 1]);
+	if (POSIX_SHELL_BINS.has(inv.bin)) {
+		const script = extractPosixShellScript(inv.args);
+		if (script) return shellMutatingCommand(script);
 	}
 	if (inv.bin === "eval" && inv.args.length > 0) return shellMutatingCommand(inv.args.join(" "));
 	if (inv.bin === "xargs") {
@@ -951,8 +1040,8 @@ function shellWriteRedirect(command: string): string | undefined {
 		}
 		if (ch !== ">") continue;
 		const next = command[i + 1];
-		// fd duplication like 2>&1 or >&2 does not touch a file.
-		if (next === "&" && /^(?:[0-9]+|-)/.test(command.slice(i + 2))) continue;
+		// fd duplication/close like 2>&1, >&2, or 2>&- does not touch a file; reject filename suffixes like 2>&1file.
+		if (next === "&" && /^(?:[0-9]+|-)(?=$|[\s;|&)])/.test(command.slice(i + 2))) continue;
 		// Discarding output to /dev/null (e.g. 2>/dev/null, >/dev/null, &>/dev/null) is read-only.
 		const targetOffset = next === ">" || next === "|" ? 2 : 1;
 		if (/^\s*\/dev\/null(?=$|[\s;|&)])/.test(command.slice(i + targetOffset))) continue;
@@ -1037,7 +1126,36 @@ function checkShellWriteInvocation(inv: { bin: string; args: string[] }): string
 		if (args.length > 0 && args.every((arg) => ["--version", "-v", "-V", "--help", "-h"].includes(arg))) return undefined;
 		return bin;
 	}
+	if (bin === "env" && args.some((arg) => arg === "-S" || arg.startsWith("-S") || arg === "--split-string" || arg.startsWith("--split-string="))) {
+		return "env -S";
+	}
 	if (bin === "source" || bin === ".") return bin;
+	return undefined;
+}
+
+function shellUnsupportedGrammar(command: string): string | undefined {
+	let quote: "'" | '"' | null = null;
+	for (let i = 0; i < command.length; i++) {
+		const ch = command[i];
+		if (quote === "'") {
+			if (ch === "'") quote = null;
+			continue;
+		}
+		if (ch === "\\" && i + 1 < command.length) {
+			i++;
+			continue;
+		}
+		if (quote === '"') {
+			if (ch === '"') quote = null;
+			continue;
+		}
+		if (ch === "'" || ch === '"') {
+			quote = ch;
+			continue;
+		}
+		if (ch === "(" || ch === ")") return "shell subshell/group";
+		if (ch === "<" && command[i + 1] === "<") return "shell here-doc/string <<";
+	}
 	return undefined;
 }
 
@@ -1080,11 +1198,15 @@ export function shellWriteBlock(command: string): string | undefined {
 	}
 	const expansion = shellDynamicExpansion(command);
 	if (expansion) return expansion;
+	const grammar = shellUnsupportedGrammar(command);
+	if (grammar) return grammar;
 	const redirect = shellWriteRedirect(command);
 	if (redirect) return redirect;
 	for (const segment of splitShellSegments(command)) {
 		const inv = parseShellInvocation(segment);
 		if (!inv) continue;
+		if (SHELL_COMPOUND_KEYWORDS.has(inv.bin)) return `shell compound syntax ${inv.bin}`;
+		if (inv.bin.startsWith("$")) return `shell variable command ${inv.bin}`;
 		if (inv.bin === "eval") {
 			if (inv.args.length > 0) {
 				const blocked = shellWriteBlock(inv.args.join(" "));
@@ -1092,17 +1214,24 @@ export function shellWriteBlock(command: string): string | undefined {
 			}
 			return "eval";
 		}
-		if (inv.bin === "sh" || inv.bin === "bash" || inv.bin === "zsh" || inv.bin === "dash" || inv.bin === "ksh") {
-			const cIdx = inv.args.findIndex((arg) => /^-[a-zA-Z]*c$/.test(arg));
-			if (cIdx >= 0 && inv.args[cIdx + 1]) {
-				const blocked = shellWriteBlock(inv.args[cIdx + 1]);
-				if (blocked) return blocked;
-			}
+		if (POSIX_SHELL_BINS.has(inv.bin)) {
+			if (isVersionOrHelpOnly(inv.args)) continue;
+			const script = extractPosixShellScript(inv.args);
+			if (!script) return inv.bin;
+			const blocked = shellWriteBlock(script);
+			if (blocked) return blocked;
+			continue;
 		}
+		if (BLOCKED_SHELL_BINS.has(inv.bin) || (inv.bin === "cmd" && inv.args.length > 0)) return inv.bin;
 		if (inv.bin === "xargs") {
 			let idx = 0;
 			while (idx < inv.args.length && inv.args[idx].startsWith("-")) {
-				idx += ["-I", "-n", "-P", "-L", "-s", "-d", "-a", "-E"].includes(inv.args[idx]) ? 2 : 1;
+				const flag = inv.args[idx];
+				if (flag === "--") {
+					idx++;
+					break;
+				}
+				idx += XARGS_VALUE_FLAGS.has(flag) && idx + 1 < inv.args.length ? 2 : 1;
 			}
 			if (idx < inv.args.length) {
 				const blocked = shellWriteBlock(inv.args.slice(idx).join(" "));
@@ -1457,7 +1586,7 @@ export function fabricExecWriteBlock(code: string, payloads?: unknown): string |
 					const destructureBlock = inspectProviderDestructuring(tokens, openBrace, i - 2, root);
 					if (destructureBlock) return destructureBlock;
 					const slice = tokens.slice(openBrace + 1, i - 2);
-					if (root === "pi" && slice.some((t) => (t.kind === "ident" || t.kind === "string") && (t.value === "bash" || t.value === "powershell"))) {
+					if (root === "pi" && slice.some((t) => (t.kind === "ident" || t.kind === "string") && t.value === "bash")) {
 						scanAllShellStrings = true;
 					}
 					continue;
@@ -1487,7 +1616,7 @@ export function fabricExecWriteBlock(code: string, payloads?: unknown): string |
 			if (!isReadOnlyFabricRef(inspected.ref)) {
 				return `/better's helper only reads and rewrites, so tools.call(${inspected.ref}) inside fabric_exec is off.`;
 			}
-			if (inspected.ref === "pi.bash" || inspected.ref === "pi.powershell") {
+			if (inspected.ref === "pi.bash") {
 				const shellArgs = extractInlineShellArgs(argTokens);
 				directShellStrings.push(...shellArgs.literals);
 				if (shellArgs.hasDynamic) scanAllShellStrings = true;
@@ -1499,7 +1628,7 @@ export function fabricExecWriteBlock(code: string, payloads?: unknown): string |
 		if (!isReadOnlyFabricRef(ref)) {
 			return `/better's helper only reads and rewrites, so ${ref} inside fabric_exec is off.`;
 		}
-		if (ref === "pi.bash" || ref === "pi.powershell") {
+		if (ref === "pi.bash") {
 			if (isDirectCall) {
 				const closeIdx = findMatchingClose(tokens, callIdx, "(", ")");
 				const argTokens = closeIdx > callIdx ? tokens.slice(callIdx + 1, closeIdx) : [];
@@ -1554,7 +1683,7 @@ export function helperToolBlock(toolName: string, activeTools: string[], input?:
 		const reason = fabricExecWriteBlock(record.code, record.payloads);
 		if (reason) return { block: true, reason };
 	}
-	if ((toolName === "bash" || toolName === "powershell") && typeof record?.command === "string") {
+	if (toolName === "bash" && typeof record?.command === "string") {
 		const blocked = shellWriteBlock(record.command);
 		if (blocked) return { block: true, reason: `/better's helper only reads and rewrites, so ${blocked} is off.` };
 	}
