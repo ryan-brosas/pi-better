@@ -287,15 +287,45 @@ function canStartRegex(prev: JsToken | undefined): boolean {
 	return false;
 }
 
+function decodeJsEscape(code: string, i: number): { text: string; next: number } {
+	const esc = code[i + 1];
+	if (esc === undefined) return { text: "", next: i + 1 };
+	if (esc === "\n" || esc === "\u2028" || esc === "\u2029") return { text: "", next: i + 2 };
+	if (esc === "\r") return { text: "", next: code[i + 2] === "\n" ? i + 3 : i + 2 };
+	if (esc === "n") return { text: "\n", next: i + 2 };
+	if (esc === "t") return { text: "\t", next: i + 2 };
+	if (esc === "r") return { text: "\r", next: i + 2 };
+	if (esc === "b") return { text: "\b", next: i + 2 };
+	if (esc === "f") return { text: "\f", next: i + 2 };
+	if (esc === "v") return { text: "\v", next: i + 2 };
+	if (esc === "0" && !/[0-9]/.test(code[i + 2] ?? "")) return { text: "\0", next: i + 2 };
+	if (esc === "x" && /^[0-9a-fA-F]{2}/.test(code.slice(i + 2, i + 4))) {
+		return { text: String.fromCharCode(parseInt(code.slice(i + 2, i + 4), 16)), next: i + 4 };
+	}
+	if (esc === "u") {
+		if (code[i + 2] === "{") {
+			const end = code.indexOf("}", i + 3);
+			const hex = end > i + 3 ? code.slice(i + 3, end) : "";
+			if (/^[0-9a-fA-F]+$/.test(hex)) {
+				const cp = parseInt(hex, 16);
+				if (cp <= 0x10ffff) return { text: String.fromCodePoint(cp), next: end + 1 };
+			}
+		} else if (/^[0-9a-fA-F]{4}/.test(code.slice(i + 2, i + 6))) {
+			return { text: String.fromCharCode(parseInt(code.slice(i + 2, i + 6), 16)), next: i + 6 };
+		}
+	}
+	return { text: esc, next: i + 2 };
+}
+
 function readJsString(code: string, start: number, quote: "'" | '"'): { value: string; next: number } {
 	let i = start + 1;
 	let value = "";
 	while (i < code.length) {
 		const ch = code[i];
 		if (ch === "\\") {
-			const esc = code[i + 1];
-			value += esc === "n" ? "\n" : esc === "t" ? "\t" : esc === "r" ? "\r" : (esc ?? "");
-			i += 2;
+			const decoded = decodeJsEscape(code, i);
+			value += decoded.text;
+			i = decoded.next;
 			continue;
 		}
 		if (ch === quote) return { value, next: i + 1 };
@@ -311,9 +341,9 @@ function readJsTemplateChunk(code: string, start: number): { value: string; next
 	while (i < code.length) {
 		const ch = code[i];
 		if (ch === "\\") {
-			const esc = code[i + 1];
-			value += esc === "n" ? "\n" : esc === "t" ? "\t" : esc === "r" ? "\r" : (esc ?? "");
-			i += 2;
+			const decoded = decodeJsEscape(code, i);
+			value += decoded.text;
+			i = decoded.next;
 			continue;
 		}
 		if (ch === "$" && code[i + 1] === "{") return { value, next: i + 2, hasExpr: true };
@@ -583,20 +613,110 @@ function extractInlineShellArgs(argTokens: readonly JsToken[]): { literals: stri
 	return { literals, hasDynamic };
 }
 
-function splitShellSegments(command: string): string[] {
-	const segments: string[] = [];
-	let cur = "";
+function normalizeShellLineContinuations(command: string): string {
+	let out = "";
 	let quote: "'" | '"' | null = null;
 	for (let i = 0; i < command.length; i++) {
 		const ch = command[i];
+		if (quote === "'") {
+			out += ch;
+			if (ch === "'") quote = null;
+			continue;
+		}
+		if (ch === "\\") {
+			if (command[i + 1] === "\n") {
+				i++;
+				continue;
+			}
+			if (command[i + 1] === "\r" && command[i + 2] === "\n") {
+				i += 2;
+				continue;
+			}
+			if (i + 1 < command.length) {
+				out += ch + command[i + 1];
+				i++;
+				continue;
+			}
+		}
+		if (quote === '"') {
+			out += ch;
+			if (ch === '"') quote = null;
+			continue;
+		}
+		if (ch === "'" || ch === '"') {
+			quote = ch;
+			out += ch;
+			continue;
+		}
+		out += ch;
+	}
+	return out;
+}
+
+function stripSafeOutputRedirections(command: string): string {
+	let out = "";
+	let quote: "'" | '"' | null = null;
+	for (let i = 0; i < command.length; i++) {
+		const ch = command[i];
+		if (quote === "'") {
+			out += ch;
+			if (ch === "'") quote = null;
+			continue;
+		}
+		if (ch === "\\" && i + 1 < command.length) {
+			out += ch + command[i + 1];
+			i++;
+			continue;
+		}
+		if (quote === '"') {
+			out += ch;
+			if (ch === '"') quote = null;
+			continue;
+		}
+		if (ch === "'" || ch === '"') {
+			quote = ch;
+			out += ch;
+			continue;
+		}
+		if (ch === "&" && command[i + 1] === ">" && (out.length === 0 || /[\s;|&]$/.test(out))) {
+			const m = command.slice(i).match(/^&(?:>>|>\||>)\s*\/dev\/null(?=$|[\s;|&)])/);
+			if (m) {
+				out += " ";
+				i += m[0].length - 1;
+				continue;
+			}
+		}
+		if (ch === ">") {
+			const m =
+				command.slice(i).match(/^>&(?:[0-9]+|-)(?=$|[\s;|&)])/) ??
+				command.slice(i).match(/^(?:>>|>\||>)\s*\/dev\/null(?=$|[\s;|&)])/);
+			if (m) {
+				out = out.replace(/(?:^|(?<=[\s;|&]))[0-9]+$/, "");
+				out += " ";
+				i += m[0].length - 1;
+				continue;
+			}
+		}
+		out += ch;
+	}
+	return out;
+}
+
+function splitShellSegments(command: string): string[] {
+	const cleaned = stripSafeOutputRedirections(normalizeShellLineContinuations(command));
+	const segments: string[] = [];
+	let cur = "";
+	let quote: "'" | '"' | null = null;
+	for (let i = 0; i < cleaned.length; i++) {
+		const ch = cleaned[i];
 		if (quote === "'") {
 			if (ch === "'") quote = null;
 			cur += ch;
 			continue;
 		}
 		if (quote === '"') {
-			if (ch === "\\" && i + 1 < command.length) {
-				cur += ch + command[i + 1];
+			if (ch === "\\" && i + 1 < cleaned.length) {
+				cur += ch + cleaned[i + 1];
 				i++;
 				continue;
 			}
@@ -604,8 +724,8 @@ function splitShellSegments(command: string): string[] {
 			cur += ch;
 			continue;
 		}
-		if (ch === "\\" && i + 1 < command.length) {
-			cur += ch + command[i + 1];
+		if (ch === "\\" && i + 1 < cleaned.length) {
+			cur += ch + cleaned[i + 1];
 			i++;
 			continue;
 		}
@@ -651,7 +771,15 @@ function tokenizeSegment(segment: string): ShellToken[] {
 		if (quote === '"') {
 			if (ch === "\\" && i + 1 < segment.length) {
 				const next = segment[i + 1];
-				cur += /[$"`\\\n]/.test(next) ? next : `\\${next}`;
+				if (next === "\n") {
+					i++;
+					continue;
+				}
+				if (next === "\r" && segment[i + 2] === "\n") {
+					i += 2;
+					continue;
+				}
+				cur += /[$"`\\]/.test(next) ? next : `\\${next}`;
 				i++;
 				continue;
 			}
@@ -666,6 +794,14 @@ function tokenizeSegment(segment: string): ShellToken[] {
 			continue;
 		}
 		if (ch === "\\" && i + 1 < segment.length) {
+			if (segment[i + 1] === "\n") {
+				i++;
+				continue;
+			}
+			if (segment[i + 1] === "\r" && segment[i + 2] === "\n") {
+				i += 2;
+				continue;
+			}
 			hasToken = true;
 			cur += segment[i + 1];
 			i++;
@@ -1095,17 +1231,23 @@ const XARGS_VALUE_FLAGS = new Set([
 	"--eof",
 ]);
 
-function extractPosixShellScript(args: readonly string[], argDynamic?: readonly boolean[]): string | undefined {
+function extractPosixShellScript(
+	args: readonly string[],
+	argDynamic?: readonly boolean[],
+	argSplitCapable?: readonly boolean[],
+): string | undefined {
 	let i = 0;
 	while (i < args.length) {
-		if (argDynamic?.[i]) return undefined;
+		if (argDynamic?.[i] || argSplitCapable?.[i]) return undefined;
 		const arg = args[i];
 		if (/^-[euxlp]+$/.test(arg)) {
 			i++;
 			continue;
 		}
 		if (/^-[euxlp]*c$/.test(arg)) {
-			if (i + 1 === args.length - 1 && args[i + 1].length > 0 && !argDynamic?.[i + 1]) return args[i + 1];
+			if (i + 1 === args.length - 1 && args[i + 1].length > 0 && !argDynamic?.[i + 1] && !argSplitCapable?.[i + 1]) {
+				return args[i + 1];
+			}
 			return undefined;
 		}
 		return undefined;
@@ -1124,7 +1266,7 @@ function shellControlInvocation(inv: ShellInvocation): string | undefined {
 	if (inv.bin === "ovnfs") return checkOvnfsInvocation(inv.args);
 	if (inv.bin === "supercomputer") return checkSupercomputerInvocation(inv.args);
 	if (POSIX_SHELL_BINS.has(inv.bin)) {
-		const script = extractPosixShellScript(inv.args, inv.argDynamic);
+		const script = extractPosixShellScript(inv.args, inv.argDynamic, inv.argSplitCapable);
 		if (script) return shellMutatingCommand(script);
 	}
 	if (inv.bin === "eval" && inv.args.length > 0) return shellMutatingCommand(inv.args.join(" "));
@@ -1144,11 +1286,12 @@ function shellControlInvocation(inv: ShellInvocation): string | undefined {
 
 /** Returns the blocked command label (e.g. "hc run", "hc file write", "herdr-app do") when invoked in command position. */
 export function shellMutatingCommand(command: string): string | undefined {
-	for (const nested of nestedShellCommands(command)) {
+	const normalized = normalizeShellLineContinuations(command);
+	for (const nested of nestedShellCommands(normalized)) {
 		const blocked = shellMutatingCommand(nested);
 		if (blocked) return blocked;
 	}
-	for (const segment of splitShellSegments(command)) {
+	for (const segment of splitShellSegments(normalized)) {
 		const inv = parseShellInvocation(segment);
 		if (!inv) continue;
 		const blocked = shellControlInvocation(inv);
@@ -1649,16 +1792,71 @@ function checkShellWriteInvocation(inv: ShellInvocation): string | undefined {
 	if (bin === "awk" || bin === "gawk" || bin === "mawk" || bin === "nawk") return checkAwkInvocation(bin, args, argDynamic, argSplitCapable);
 	if ((bin === "perl" || bin === "ruby") && args.some((arg) => /^-[a-zA-Z]*i/.test(arg))) return `${bin} -i`;
 	if (bin === "find") {
-		const flag = args.find((arg) => ["-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf", "-fwrite", "-fls"].includes(arg));
-		if (flag) return `find ${flag}`;
+		const safeValFlags = new Set([
+			"-name",
+			"-iname",
+			"-path",
+			"-ipath",
+			"-wholename",
+			"-iwholename",
+			"-regex",
+			"-iregex",
+			"-type",
+			"-maxdepth",
+			"-mindepth",
+			"-size",
+			"-mtime",
+			"-mmin",
+			"-newer",
+			"-user",
+			"-group",
+			"-perm",
+			"-samefile",
+			"-inum",
+			"-links",
+		]);
+		for (let i = 0; i < args.length; i++) {
+			const arg = args[i];
+			if (["-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf", "-fwrite", "-fls"].includes(arg)) {
+				return `find ${arg}`;
+			}
+			if (argSplitCapable[i] && argDynamic[i]) return "find";
+			if (!argDynamic[i] && !argSplitCapable[i] && safeValFlags.has(arg)) {
+				if (i + 1 >= args.length || (argSplitCapable[i + 1] && argDynamic[i + 1])) return "find";
+				i++;
+				continue;
+			}
+			if (argDynamic[i] && (arg.startsWith("$") || arg.startsWith("-"))) return "find";
+		}
 	}
-	if (bin === "sort" && args.some((arg) => arg === "-o" || arg.startsWith("-o") || arg.startsWith("--output"))) return "sort -o";
+	if (bin === "sort") {
+		const safeValFlags = new Set(["-t", "--field-separator", "-k", "--key", "-S", "--buffer-size", "-T", "--temporary-directory"]);
+		for (let i = 0; i < args.length; i++) {
+			const arg = args[i];
+			if (arg === "--" && !argDynamic[i] && !argSplitCapable[i]) break;
+			if (arg === "-o" || /^-[a-zA-Z]*o/.test(arg) || arg === "--output" || arg.startsWith("--output=")) return "sort -o";
+			if (argSplitCapable[i] && (argDynamic[i] || /^[?*[]/.test(arg))) return "sort -o";
+			if (!argDynamic[i] && !argSplitCapable[i] && safeValFlags.has(arg)) {
+				if (i + 1 >= args.length || argSplitCapable[i + 1]) return "sort -o";
+				i++;
+				continue;
+			}
+			if (argDynamic[i] && (arg.startsWith("$") || arg.startsWith("-"))) return "sort -o";
+		}
+	}
 	if (bin === "git") {
 		let idx = 0;
 		while (idx < args.length && args[idx].startsWith("-")) {
 			const flag = args[idx];
 			if (argDynamic[idx] || argSplitCapable[idx]) return "git";
-			if (flag === "-c" || flag.startsWith("-c") || flag === "--config-env" || flag.startsWith("--config-env=")) {
+			if (
+				flag === "-c" ||
+				flag.startsWith("-c") ||
+				flag === "--config-env" ||
+				flag.startsWith("--config-env=") ||
+				flag === "--exec-path" ||
+				flag.startsWith("--exec-path=")
+			) {
 				return "git -c";
 			}
 			const takesVal = ["-C", "--git-dir", "--work-tree", "--namespace", "--super-prefix"].includes(flag) && idx + 1 < args.length;
@@ -1669,42 +1867,143 @@ function checkShellWriteInvocation(inv: ShellInvocation): string | undefined {
 		if (!sub) return undefined;
 		if (argDynamic[idx] || argSplitCapable[idx]) return "git";
 		const rest = args.slice(idx + 1);
-		const hasOutputOption = rest.some((arg) => arg === "--output" || arg.startsWith("--output="));
+		const restDynamic = argDynamic.slice(idx + 1);
+		const restSplit = argSplitCapable.slice(idx + 1);
+		const ddIdx = rest.findIndex((arg, k) => arg === "--" && !restDynamic[k] && !restSplit[k]);
+		const preDashLen = ddIdx === -1 ? rest.length : ddIdx;
+		const preDash = rest.slice(0, preDashLen);
+		const hasOutputOption = preDash.some((arg) => arg === "--output" || arg.startsWith("--output="));
+		const hasUnresolvedPreDashOption = (safeValFlags?: ReadonlySet<string>): boolean => {
+			for (let k = 0; k < preDashLen; k++) {
+				const arg = rest[k];
+				if (restSplit[k] && (restDynamic[k] || /^[?*[]/.test(arg))) return true;
+				if (!restDynamic[k] && !restSplit[k] && safeValFlags?.has(arg)) {
+					if (k + 1 >= preDashLen || restSplit[k + 1]) return true;
+					k++;
+					continue;
+				}
+				if (restDynamic[k] && (arg.startsWith("$") || arg.startsWith("-"))) return true;
+			}
+			return false;
+		};
+		const gitReadValFlags = new Set([
+			"-n",
+			"--max-count",
+			"-S",
+			"-G",
+			"-L",
+			...(sub === "grep" ? ["-e"] : []),
+			"--grep",
+			"--author",
+			"--committer",
+			"--since",
+			"--after",
+			"--until",
+			"--before",
+		]);
 		const readSubs = new Set(["status", "log", "diff", "show", "rev-parse", "ls-files", "blame", "grep", "describe", "cat-file", "name-rev", "merge-base", "shortlog", "for-each-ref"]);
 		if (readSubs.has(sub)) {
 			if (hasOutputOption) return `git ${sub} --output`;
-			if (sub === "grep" && rest.some((arg) => arg === "-O" || arg.startsWith("-O") || arg === "--open-files-in-pager" || arg.startsWith("--open-files-in-pager="))) {
+			if (sub === "grep" && preDash.some((arg) => arg === "-O" || arg.startsWith("-O") || arg === "--open-files-in-pager" || arg.startsWith("--open-files-in-pager="))) {
 				return "git grep -O";
 			}
+			if (hasUnresolvedPreDashOption(gitReadValFlags)) return `git ${sub}`;
 			return undefined;
 		}
 		if (sub === "reflog") {
 			if (hasOutputOption) return "git reflog --output";
+			if (hasUnresolvedPreDashOption(gitReadValFlags)) return "git reflog";
 			if (rest.length === 0) return undefined;
-			if (rest[0] === "show" || rest[0] === "list" || rest[0] === "exists") return undefined;
-			if (rest[0].startsWith("-") && !rest.some((arg) => ["expire", "delete", "drop", "write"].includes(arg))) return undefined;
+			if (!restDynamic[0] && !restSplit[0] && (rest[0] === "show" || rest[0] === "list" || rest[0] === "exists")) return undefined;
+			if (rest[0].startsWith("-") && !preDash.some((arg) => ["expire", "delete", "drop", "write"].includes(arg))) return undefined;
 			return `git reflog ${rest[0]}`;
 		}
 		if (sub === "remote") {
-			if (rest.length === 0 || rest.every((arg) => arg === "-v" || arg === "--verbose") || rest[0] === "show" || rest[0] === "get-url") return undefined;
+			if (hasUnresolvedPreDashOption()) return "git remote";
+			if (rest.length === 0 || rest.every((arg, k) => !restDynamic[k] && !restSplit[k] && (arg === "-v" || arg === "--verbose"))) return undefined;
+			if (!restDynamic[0] && !restSplit[0] && (rest[0] === "show" || rest[0] === "get-url")) return undefined;
 			return `git remote ${rest[0]}`;
 		}
 		if (sub === "branch" || sub === "tag") {
 			if (rest.length === 0) return undefined;
-			if (rest.every((arg) => ["-a", "-r", "-v", "-vv", "--list", "--show-current", "--contains", "--no-contains", "--merged", "--no-merged"].includes(arg))) return undefined;
+			const boolFlags =
+				sub === "branch"
+					? new Set(["-a", "--all", "-r", "--remotes", "-v", "-vv", "--verbose", "-q", "--quiet", "-i", "--ignore-case", "--show-current", "--abbrev", "--no-abbrev", "--color", "--no-color", "--column", "--no-column", "--omit-empty"])
+					: new Set(["-v", "--verify", "-n", "-i", "--ignore-case", "--color", "--no-color", "--column", "--no-column", "--omit-empty"]);
+			const optCommitFlags = new Set(["--contains", "--no-contains", "--merged", "--no-merged", "--points-at"]);
+			const reqValFlags = new Set(["--sort", "--format"]);
+			const inlineValRe = sub === "tag" ? /^(?:--(?:contains|no-contains|merged|no-merged|points-at|sort|format|color|column|abbrev)=|-n[0-9]+$)/ : /^--(?:contains|no-contains|merged|no-merged|points-at|sort|format|color|column|abbrev)=/;
+			let sawList = false;
+			let sawDoubleDash = false;
+			let ok = true;
+			for (let k = 0; k < rest.length; k++) {
+				const arg = rest[k];
+				if (sawDoubleDash) {
+					if (!sawList || (restSplit[k] && restDynamic[k])) {
+						ok = false;
+						break;
+					}
+					continue;
+				}
+				if (arg === "--") {
+					if (restDynamic[k] || restSplit[k] || !sawList) {
+						ok = false;
+						break;
+					}
+					sawDoubleDash = true;
+					continue;
+				}
+				if (restSplit[k] && (restDynamic[k] || /^[?*[]/.test(arg))) {
+					ok = false;
+					break;
+				}
+				if (!restDynamic[k] && (arg === "-l" || arg === "--list")) {
+					sawList = true;
+					continue;
+				}
+				if (!restDynamic[k] && boolFlags.has(arg)) continue;
+				if (!restDynamic[k] && optCommitFlags.has(arg)) {
+					if (k + 1 < rest.length && !rest[k + 1].startsWith("-")) {
+						if (restSplit[k + 1] || (restDynamic[k + 1] && rest[k + 1].startsWith("$"))) {
+							ok = false;
+							break;
+						}
+						k++;
+					}
+					continue;
+				}
+				if (!restDynamic[k] && reqValFlags.has(arg)) {
+					if (k + 1 >= rest.length || restSplit[k + 1] || (restDynamic[k + 1] && rest[k + 1].startsWith("$"))) {
+						ok = false;
+						break;
+					}
+					k++;
+					continue;
+				}
+				if (inlineValRe.test(arg) && !restSplit[k]) continue;
+				if (arg.startsWith("-") || !sawList || (restDynamic[k] && arg.startsWith("$"))) {
+					ok = false;
+					break;
+				}
+			}
+			if (ok) return undefined;
 			return `git ${sub}`;
 		}
 		if (sub === "stash") {
 			if (hasOutputOption) return "git stash --output";
-			if (rest[0] === "list" || rest[0] === "show") return undefined;
+			if (hasUnresolvedPreDashOption(gitReadValFlags)) return "git stash";
+			if (!restDynamic[0] && !restSplit[0] && (rest[0] === "list" || rest[0] === "show")) return undefined;
 			return `git stash${rest[0] ? ` ${rest[0]}` : ""}`;
 		}
 		if (sub === "config") {
-			if (rest.some((arg) => arg === "--get" || arg === "--list" || arg === "-l" || arg === "--get-all" || arg === "--get-regexp")) return undefined;
+			if (hasUnresolvedPreDashOption()) return "git config";
+			if (preDash.some((arg) => ["--add", "--unset", "--unset-all", "--replace-all", "--rename-section", "--remove-section", "-e", "--edit", "--set", "--set-all"].includes(arg))) return "git config";
+			if (preDash.some((arg, k) => !restDynamic[k] && !restSplit[k] && (arg === "--get" || arg === "--list" || arg === "-l" || arg === "--get-all" || arg === "--get-regexp"))) return undefined;
 			return "git config";
 		}
 		if (sub === "worktree") {
-			if (rest[0] === "list" || rest.length === 0) return undefined;
+			if (hasUnresolvedPreDashOption()) return "git worktree";
+			if (rest.length === 0 || (!restDynamic[0] && !restSplit[0] && rest[0] === "list")) return undefined;
 			return `git worktree ${rest[0]}`;
 		}
 		return `git ${sub}`;
@@ -1715,10 +2014,22 @@ function checkShellWriteInvocation(inv: ShellInvocation): string | undefined {
 		if (argDynamic[0] || argSplitCapable[0]) return "gh";
 		if (["--version", "-v", "--help", "-h", "help", "status", "search"].includes(sub)) return undefined;
 		if (sub === "api") {
+			const boolFlags = new Set(["-i", "--include", "--paginate", "--slurp", "--silent", "--verbose", "-h", "--help"]);
+			const valueFlags = new Set(["-H", "--header", "-q", "--jq", "-t", "--template", "--cache", "--hostname", "-p", "--preview"]);
+			const inlineValRe = /^(?:-[Hqtp].+|--(?:header|jq|template|cache|hostname|preview)=)/;
+			let sawDoubleDash = false;
 			for (let i = 1; i < args.length; i++) {
 				const arg = args[i];
+				if (sawDoubleDash) {
+					if (argSplitCapable[i]) return "gh api write";
+					continue;
+				}
+				if (arg === "--") {
+					if (argDynamic[i] || argSplitCapable[i]) return "gh api write";
+					sawDoubleDash = true;
+					continue;
+				}
 				if (argSplitCapable[i]) return "gh api write";
-				if (/^(?:-f|-F|--field|--raw-field|--input)(?:=|$)/.test(arg)) return "gh api write";
 				if (arg === "-X" || arg === "--method") {
 					if (argDynamic[i] || i + 1 >= args.length || argDynamic[i + 1] || argSplitCapable[i + 1]) return "gh api write";
 					const method = args[i + 1].toUpperCase();
@@ -1732,6 +2043,17 @@ function checkShellWriteInvocation(inv: ShellInvocation): string | undefined {
 					if (method !== "GET" && method !== "HEAD") return `gh api ${method || "write"}`;
 					continue;
 				}
+				if (arg.startsWith("-")) {
+					if (!argDynamic[i] && boolFlags.has(arg)) continue;
+					if (!argDynamic[i] && valueFlags.has(arg)) {
+						if (i + 1 >= args.length || argSplitCapable[i + 1]) return "gh api write";
+						i++;
+						continue;
+					}
+					if (inlineValRe.test(arg)) continue;
+					return "gh api write";
+				}
+				if (argDynamic[i] && arg.startsWith("$")) return "gh api write";
 			}
 			return undefined;
 		}
@@ -1742,16 +2064,45 @@ function checkShellWriteInvocation(inv: ShellInvocation): string | undefined {
 	}
 	if (["npm", "pnpm", "yarn", "bun", "pip", "pip3", "cargo"].includes(bin)) {
 		const sub = args[0];
-		if (!sub || ["--version", "-v", "-V", "--help", "-h", "ls", "list", "view", "info", "outdated", "why", "show"].includes(sub)) return undefined;
-		if (sub === "pkg" && args[1] === "get") return undefined;
+		if (!sub) return undefined;
+		if (argDynamic[0] || argSplitCapable[0]) return bin;
+		if (["--version", "-v", "-V", "--help", "-h", "ls", "list", "view", "info", "outdated", "why", "show"].includes(sub)) return undefined;
+		if (sub === "pkg" && !argDynamic[1] && !argSplitCapable[1] && args[1] === "get") return undefined;
 		return `${bin} ${sub}`;
 	}
-	if (bin === "curl" && args.some((arg) => /^(?:-o|-O|-T|-d|-F|-X)|^(?:--output|--remote-name|--upload-file|--data|--form|--request)/.test(arg))) return "curl write";
+	if (bin === "curl") {
+		for (let i = 0; i < args.length; i++) {
+			const arg = args[i];
+			if (arg === "--" && !argDynamic[i] && !argSplitCapable[i]) break;
+			if (argSplitCapable[i] && (argDynamic[i] || /^[?*[]/.test(arg))) return "curl write";
+			if (
+				/^-[a-zA-Z]*[oOTdFXcDK]/.test(arg) ||
+				/^--(?:output|remote-name|upload-file|data|form|request|json|cookie-jar|dump-header|trace|config|stderr|netrc-file|hsts|alt-svc|etag-save)(?:=|$)/.test(arg)
+			) {
+				return "curl write";
+			}
+			if (argDynamic[i] && (arg.startsWith("$") || arg.startsWith("-"))) return "curl write";
+		}
+	}
 	if (bin === "wget") return "wget";
-	if (bin === "tar" && args.some((arg) => /^-[^-]*[xcru]/.test(arg) || arg === "--extract" || arg === "--create" || arg === "--append" || arg === "--update")) return "tar write";
+	if (bin === "tar") {
+		for (let i = 0; i < args.length; i++) {
+			const arg = args[i];
+			if (arg === "--" && !argDynamic[i] && !argSplitCapable[i]) break;
+			if (argSplitCapable[i] && (argDynamic[i] || /^[?*[]/.test(arg))) return "tar write";
+			if (argDynamic[i] && (arg.startsWith("$") || arg.startsWith("-"))) return "tar write";
+			if (
+				(i === 0 && /^[a-zA-Z]*[xcru]/.test(arg)) ||
+				/^-[^-]*[xcru]/.test(arg) ||
+				["--extract", "--create", "--append", "--update", "--get", "--delete", "--catenate", "--concatenate"].includes(arg)
+			) {
+				return "tar write";
+			}
+		}
+	}
 	if (["unzip", "gunzip", "bzip2", "bunzip2", "xz", "unxz"].includes(bin)) return bin;
 	if (bin === "gzip") {
-		if (args.some((arg) => arg === "-c" || arg === "--stdout")) return undefined;
+		if (args.some((arg, i) => !argDynamic[i] && !argSplitCapable[i] && (arg === "-c" || arg === "--stdout"))) return undefined;
 		return "gzip";
 	}
 	if (["node", "bun", "deno", "python", "python3", "ruby", "php", "perl", "lua", "osascript"].includes(bin)) {
@@ -1799,7 +2150,7 @@ function shellUnsupportedGrammar(command: string): string | undefined {
 			continue;
 		}
 		if (ch === "(" || ch === ")") return "shell subshell/group";
-		if (ch === "<" && command[i + 1] === "<") return "shell here-doc/string <<";
+		if (ch === "<") return command[i + 1] === "<" ? "shell here-doc/string <<" : "shell input redirection <";
 	}
 	return undefined;
 }
@@ -1835,17 +2186,18 @@ function shellDynamicExpansion(command: string): string | undefined {
 
 /** Returns a refusal label when a shell command may mutate files, processes, repos, or state; undefined for read-only commands. */
 export function shellWriteBlock(command: string): string | undefined {
-	const mutating = shellMutatingCommand(command);
+	const normalized = normalizeShellLineContinuations(command);
+	const mutating = shellMutatingCommand(normalized);
 	if (mutating) return mutating;
-	for (const nested of nestedShellCommands(command)) {
+	for (const nested of nestedShellCommands(normalized)) {
 		const blocked = shellWriteBlock(nested);
 		if (blocked) return blocked;
 	}
-	const expansion = shellDynamicExpansion(command);
+	const expansion = shellDynamicExpansion(normalized);
 	if (expansion) return expansion;
-	const grammar = shellUnsupportedGrammar(command);
+	const grammar = shellUnsupportedGrammar(normalized);
 	if (grammar) return grammar;
-	const redirect = shellWriteRedirect(command);
+	const redirect = shellWriteRedirect(normalized);
 	if (redirect) return redirect;
 	const checkInvocation = (inv: ShellInvocation): string | undefined => {
 		if (SHELL_COMPOUND_KEYWORDS.has(inv.bin)) return `shell compound syntax ${inv.bin}`;
@@ -1858,8 +2210,8 @@ export function shellWriteBlock(command: string): string | undefined {
 			return "eval";
 		}
 		if (POSIX_SHELL_BINS.has(inv.bin)) {
-			if (isVersionOrHelpOnly(inv.args) && inv.argDynamic.every((d) => !d)) return undefined;
-			const script = extractPosixShellScript(inv.args, inv.argDynamic);
+			if (isVersionOrHelpOnly(inv.args) && inv.argDynamic.every((d) => !d) && inv.argSplitCapable.every((s) => !s)) return undefined;
+			const script = extractPosixShellScript(inv.args, inv.argDynamic, inv.argSplitCapable);
 			if (!script) return inv.bin;
 			return shellWriteBlock(script);
 		}
@@ -1867,6 +2219,7 @@ export function shellWriteBlock(command: string): string | undefined {
 		if (inv.bin === "xargs") {
 			let idx = 0;
 			let replaceStr: string | undefined;
+			let sawGrouping = false;
 			const xargsBoolFlags = new Set(["-0", "--null", "-r", "--no-run-if-empty", "-t", "--verbose", "-x", "--exit", "-p", "--interactive"]);
 			while (idx < inv.args.length && inv.args[idx].startsWith("-")) {
 				const flag = inv.args[idx];
@@ -1880,37 +2233,43 @@ export function shellWriteBlock(command: string): string | undefined {
 					continue;
 				}
 				if (flag === "-i" || flag === "--replace") {
+					if (replaceStr !== undefined) return "xargs";
 					replaceStr = "{}";
 					idx++;
 					continue;
 				}
 				if (flag === "-I") {
-					if (idx + 1 >= inv.args.length || inv.argDynamic[idx + 1] || inv.argSplitCapable[idx + 1] || !inv.args[idx + 1]) return "xargs";
+					if (replaceStr !== undefined || idx + 1 >= inv.args.length || inv.argDynamic[idx + 1] || inv.argSplitCapable[idx + 1] || !inv.args[idx + 1]) return "xargs";
 					replaceStr = inv.args[idx + 1];
 					idx += 2;
 					continue;
 				}
 				if (flag.startsWith("-I") && flag.length > 2) {
+					if (replaceStr !== undefined) return "xargs";
 					replaceStr = flag.slice(2);
 					idx++;
 					continue;
 				}
 				if (flag.startsWith("--replace=")) {
+					if (replaceStr !== undefined) return "xargs";
 					replaceStr = flag.slice("--replace=".length) || "{}";
 					idx++;
 					continue;
 				}
 				if (XARGS_VALUE_FLAGS.has(flag)) {
 					if (idx + 1 >= inv.args.length || inv.argSplitCapable[idx + 1]) return "xargs";
+					if (flag === "-n" || flag === "-L" || flag === "--max-args" || flag === "--max-lines") sawGrouping = true;
 					idx += 2;
 					continue;
 				}
 				if (/^-(?:n|P|L|s|d|a|E).+/.test(flag) || /^--(?:max-args|max-procs|max-lines|max-chars|delimiter|arg-file|eof)=/.test(flag)) {
+					if (/^-(?:n|L)/.test(flag) || flag.startsWith("--max-args=") || flag.startsWith("--max-lines=")) sawGrouping = true;
 					idx++;
 					continue;
 				}
 				return "xargs";
 			}
+			if (replaceStr !== undefined && sawGrouping) return "xargs";
 			if (idx < inv.args.length) {
 				const subTokens: ShellToken[] = inv.args.slice(idx).map((value, k) => {
 					const replaced = replaceStr !== undefined && value.includes(replaceStr);
@@ -1989,7 +2348,7 @@ export function shellWriteBlock(command: string): string | undefined {
 		}
 		return checkShellWriteInvocation(inv);
 	};
-	for (const segment of splitShellSegments(command)) {
+	for (const segment of splitShellSegments(normalized)) {
 		const inv = parseShellInvocation(segment);
 		if (!inv) continue;
 		const blocked = checkInvocation(inv);
