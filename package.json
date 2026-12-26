@@ -4,14 +4,19 @@
   "description": "/better rewrites your prompt with Felix Rieseberg's \"Depth\" prompt, using your real code and files, and puts it in your input box",
   "type": "module",
   "license": "MIT",
-  "repository": { "type": "git", "url": "git+https://github.com/nicobailon/pi-better.git" },
-  "homepage": "https://github.com/nicobailon/pi-better#readme",
+  "repository": { "type": "git", "url": "git+https://github.com/ryan-brosas/pi-better.git" },
+  "homepage": "https://github.com/ryan-brosas/pi-better#readme",
   "keywords": [
     "pi-package"
   ],
   "files": [
     "index.ts",
     "better.ts",
+    "guard.ts",
+    "verify-rewrite.ts",
+    "contract-audit.ts",
+    "fabric-provider.ts",
+    "skills",
     "helper.md",
     "brief.md",
     "README.md",
@@ -19,8 +24,13 @@
     "LICENSE"
   ],
   "scripts": {
-    "test": "node --test better.test.ts progress.test.ts subagent-brief.test.ts",
-    "typecheck": "tsc -p tsconfig.json"
+    "test": "node --test better.test.ts guard.test.ts verify-rewrite.test.ts contract-audit.test.ts fabric-provider.test.ts progress.test.ts brief-hooks.test.ts",
+    "typecheck": "node scripts/typecheck.mjs",
+    "eval": "node evals/run.ts",
+    "verify": "npm test && npm run typecheck && npm run eval"
+  },
+  "devDependencies": {
+    "typescript": "^5.8.3"
   },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": "*",
@@ -29,6 +39,9 @@
   "pi": {
     "extensions": [
       "./index.ts"
+    ],
+    "skills": [
+      "./skills"
     ]
   }
 }

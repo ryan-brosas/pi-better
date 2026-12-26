@@ -1,0 +1,22 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      # progress.test.ts, brief-hooks.test.ts, and npm run typecheck require
+      # @earendil-works/pi-coding-agent and @earendil-works/pi-tui installed on the host.
+      - name: Standalone tests
+        run: node --test better.test.ts guard.test.ts verify-rewrite.test.ts contract-audit.test.ts fabric-provider.test.ts
+      - name: Eval suite
+        run: npm run eval

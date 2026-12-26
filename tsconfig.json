@@ -1,5 +1,7 @@
 {
-  // Type-check only. Pi loads index.ts with its own loader; the paths point the Pi imports at the global install.
+  // Base compiler options. Standalone `npm run typecheck` runs `scripts/typecheck.mjs`,
+  // which resolves `@earendil-works/*` and `@types` from `PI_PACKAGES_DIR`, local `node_modules`,
+  // or host global installs without hardcoding user-specific paths.
   "compilerOptions": {
     "target": "ES2022",
     "module": "NodeNext",
@@ -9,11 +11,17 @@
     "skipLibCheck": true,
     "allowImportingTsExtensions": true,
     "types": ["node"],
-    "typeRoots": ["/opt/homebrew/lib/node_modules/@earendil-works/pi-coding-agent/node_modules/@types"],
+    "typeRoots": [
+      "./node_modules/@types"
+    ],
     "paths": {
-      "@earendil-works/pi-coding-agent": ["/opt/homebrew/lib/node_modules/@earendil-works/pi-coding-agent/dist/index.d.ts"],
-      "@earendil-works/*": ["/opt/homebrew/lib/node_modules/@earendil-works/pi-coding-agent/node_modules/@earendil-works/*/dist/index.d.ts"]
+      "@earendil-works/pi-coding-agent": [
+        "./node_modules/@earendil-works/pi-coding-agent/dist/index.d.ts"
+      ],
+      "@earendil-works/*": [
+        "./node_modules/@earendil-works/*/dist/index.d.ts"
+      ]
     }
   },
-  "include": ["*.ts"]
+  "include": ["*.ts", "evals/*.ts"]
 }
