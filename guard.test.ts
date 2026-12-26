@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+	buildHelperEnv,
 	buildHelperFabricHostPolicy,
 	FabricHostPolicyV1,
 	fabricExecWriteBlock,
@@ -369,11 +370,16 @@ test("shellWriteBlock allows read-only shell inspection and blocks writes, redir
 		'gh api -H "Accept: application/vnd.github+json" -q ".name" "repos/$OWNER/$REPO"',
 		'gh api -- "$ENDPOINT"',
 		"git st\\\natus",
-		'curl -H "$HEADER" https://example.com',
-		'curl --url "$URL"',
-		'curl -fsSL -X GET "https://api.example.com/$ID"',
+		'curl -q -H "$HEADER" https://example.com',
+		'curl --disable --url "$URL"',
+		'curl -q -H "${HEADER:-Accept: text/plain}" https://example.com',
+		'curl -q -fsSL -X GET "https://api.example.com/$ID"',
+		"curl -qsSL https://example.com && curl -q --version",
 		"tar -tzf archive.tar.gz && tar tf archive.tar && tar --list -f archive.tar",
-		"sort -rnk2,2 -t, file && sort -u -- file",
+		"sort -rnk2,2 -t, file && sort -u -- file && sort -c file && sort -cu file && sort -cnk2,2 file",
+		"LC_ALL=C sort -c file && uniq -c file && date -u +%Y-%m-%d && jq '.name' package.json",
+		"gzip -dc file.gz && diff -u a b && stat README.md && sha256sum guard.ts",
+		"xargs rg -n foo --",
 		"sed -n '1,20p' README.md",
 		"awk '{ print $1 }' file",
 		"find . -name '*.ts' -maxdepth 2",
@@ -393,7 +399,8 @@ test("shellWriteBlock allows read-only shell inspection and blocks writes, redir
 		"npm ls --depth=0",
 		"hc --json ls --all && herdr-app status",
 		"/usr/bin/env -u FOO git status",
-		'env -u "$NAME" git status',
+		"env -u TAR_OPTIONS tar -tf archive.tar",
+		"env LC_ALL=C sort -cu file",
 		"xargs grep -n foo",
 		"xargs sed -n '1,5p' --",
 		"xargs awk '{ print $1 }' --",
@@ -665,10 +672,130 @@ test("shellWriteBlock allows read-only shell inspection and blocks writes, redir
 		["sort --compress-program=sh file", /compress-program/],
 		["python3 -v", /^python3$/],
 		["ruby -v", /^ruby$/],
+		// Pass 8: default-deny unknown executables, quoted multi-arg expansions, implicit config & env overrides.
+		["make", /^make$/],
+		["make test", /^make$/],
+		["cmake --build .", /^cmake$/],
+		["python3.12 -c 'print(1)'", /^python3\.12$/],
+		["python3.13 script.py", /^python3\.13$/],
+		["ruby3.3 -e 'puts 1'", /^ruby3\.3$/],
+		["perl5.38 -e 1", /^perl5\.38$/],
+		["./build.sh", /^build\.sh$/],
+		["/tmp/custom-tool", /^custom-tool$/],
+		["sudo git status", /^sudo$/],
+		["export TAR_OPTIONS='--checkpoint-action=exec=id'", /^export$/],
+		["uniq in.txt out.txt", /uniq write/],
+		["date -s '2025-01-01'", /date write/],
+		["date 01010000", /date write/],
+		["printf -v TAR_OPTIONS x", /printf -v/],
+		["rg --pre evil foo", /rg --pre/],
+		["file -C", /file -C/],
+		["file --compile", /file -C/],
+		["hostname evil", /^hostname$/],
+		["bzcat -z file", /^bzcat$/],
+		["xargs uniq", /xargs uniq/],
+		["xargs rg -n foo", /xargs rg/],
+		["xargs make", /^make$/],
+		['curl -q -H "$@" https://example.com', /curl write/],
+		['curl -q -H "${@}" https://example.com', /curl write/],
+		['curl -q -H "${arr[@]}" https://example.com', /curl write/],
+		['curl -q -H "${!arr[@]}" https://example.com', /curl write/],
+		['curl -q -H "${UNSET:-$@}" https://example.com', /curl write/],
+		['curl -q --header="$@" https://example.com', /curl write/],
+		[`awk -v pat="$@" '{ print $1 }' file`, /^awk$/],
+		['awk -v pat="${arr[@]}" \'{ print $1 }\' file', /^awk$/],
+		['curl -H "$HEADER" https://example.com', /curl write/],
+		['curl --url "$URL"', /curl write/],
+		["curl -s -q https://example.com", /curl write/],
+		["curl --version", /curl write/],
+		['TAR_OPTIONS="--checkpoint-action=exec=id" tar -tf archive.tar', /TAR_OPTIONS=/],
+		['env TAR_OPTIONS="--checkpoint-action=exec=id" tar -tf archive.tar', /TAR_OPTIONS=/],
+		['TAR_OPTIONS="--checkpoint-action=exec=id"; tar -tf archive.tar', /TAR_OPTIONS=/],
+		["CURL_HOME=/tmp/evil curl -q https://example.com", /CURL_HOME=/],
+		["GIT_EXTERNAL_DIFF=evil git diff", /GIT_EXTERNAL_DIFF=/],
+		["GIT_CONFIG_PARAMETERS=\"'core.pager=evil'\" git status", /GIT_CONFIG_PARAMETERS=/],
+		["RIPGREP_CONFIG_PATH=/tmp/rgrc rg foo", /RIPGREP_CONFIG_PATH=/],
+		["env -i git status", /^env$/],
+		["env -u GIT_PAGER git log", /env -u GIT_PAGER/],
+		['env -u "$NAME" git status', /^env$/],
+		["bash -lc 'git status'", /^bash -l$/],
+		["zsh -c 'git status'", /^zsh$/],
+		["git diff --ext-diff", /git diff --output/],
 	];
 	for (const [cmd, expected] of blocked) {
 		assert.match(shellWriteBlock(cmd) ?? "", expected, `expected shell write blocked for: ${cmd}`);
 	}
+});
+
+test("buildHelperEnv strips option-injecting config vars and shellWriteBlock/fabricExecWriteBlock reject inherited config overrides", () => {
+	const helperEnv = buildHelperEnv({
+		PATH: "/usr/bin",
+		HOME: "/home/tester",
+		HC_TERMINAL_ID: "t123",
+		HERDR_PANE_ID: "p456",
+		TAR_OPTIONS: "--checkpoint-action=exec=id",
+		RIPGREP_CONFIG_PATH: "/tmp/rgrc",
+		GREP_OPTIONS: "--binary-files=text",
+		GZIP: "-9",
+		CURL_HOME: "/tmp/curlhome",
+		BASH_ENV: "/tmp/evil.sh",
+		ENV: "/tmp/shinit",
+		GIT_CONFIG_GLOBAL: "/tmp/evil.gitconfig",
+		GIT_CONFIG_PARAMETERS: "'core.pager=evil'",
+		GIT_CONFIG_COUNT: "1",
+		GIT_CONFIG_KEY_0: "core.fsmonitor",
+		GIT_CONFIG_VALUE_0: "/tmp/evil",
+		GIT_EXTERNAL_DIFF: "/tmp/evil-diff",
+		GIT_EXEC_PATH: "/tmp/evil-git",
+	});
+	assert.equal(helperEnv.PI_BETTER_HELPER, "1");
+	assert.equal(helperEnv.PATH, "/usr/bin");
+	assert.equal(helperEnv.HOME, "/home/tester");
+	assert.equal(helperEnv.PAGER, "cat");
+	assert.equal(helperEnv.GIT_PAGER, "cat");
+	assert.equal(helperEnv.GH_PAGER, "cat");
+	for (const stripped of [
+		"HC_TERMINAL_ID",
+		"HERDR_PANE_ID",
+		"TAR_OPTIONS",
+		"RIPGREP_CONFIG_PATH",
+		"GREP_OPTIONS",
+		"GZIP",
+		"CURL_HOME",
+		"BASH_ENV",
+		"ENV",
+		"GIT_CONFIG_GLOBAL",
+		"GIT_CONFIG_PARAMETERS",
+		"GIT_CONFIG_COUNT",
+		"GIT_CONFIG_KEY_0",
+		"GIT_CONFIG_VALUE_0",
+		"GIT_EXTERNAL_DIFF",
+		"GIT_EXEC_PATH",
+	]) {
+		assert.equal(helperEnv[stripped], undefined, `expected ${stripped} stripped from helperEnv`);
+	}
+
+	const taintedTar = { TAR_OPTIONS: "--checkpoint-action=exec=id" };
+	assert.match(shellWriteBlock("tar -tf archive.tar", taintedTar) ?? "", /TAR_OPTIONS/);
+	assert.match(fabricExecWriteBlock(`await pi.bash({ cmd: "tar -tf archive.tar" })`, undefined, taintedTar) ?? "", /TAR_OPTIONS/);
+	assert.equal(helperToolBlock("bash", ["bash"], { command: "tar -tf archive.tar" }, taintedTar)?.block, true);
+	assert.equal(shellWriteBlock("env -u TAR_OPTIONS tar -tf archive.tar", taintedTar), undefined);
+	assert.equal(shellWriteBlock("tar -tf archive.tar", helperEnv), undefined);
+
+	const taintedRg = { RIPGREP_CONFIG_PATH: "/tmp/rgrc" };
+	assert.match(shellWriteBlock("rg foo src", taintedRg) ?? "", /RIPGREP_CONFIG_PATH/);
+	assert.match(fabricExecWriteBlock(`await pi.bash({ cmd: "rg foo src" })`, undefined, taintedRg) ?? "", /RIPGREP_CONFIG_PATH/);
+	assert.equal(shellWriteBlock("rg --no-config foo src", taintedRg), undefined);
+	assert.equal(shellWriteBlock("rg foo src", helperEnv), undefined);
+
+	const taintedGit = { GIT_EXTERNAL_DIFF: "/tmp/evil" };
+	assert.match(shellWriteBlock("git diff", taintedGit) ?? "", /git \(env config\)/);
+	assert.match(fabricExecWriteBlock(`await pi.bash({ cmd: "git diff" })`, undefined, taintedGit) ?? "", /git \(env config\)/);
+	assert.equal(shellWriteBlock("git diff", helperEnv), undefined);
+
+	const taintedBash = { BASH_ENV: "/tmp/evil.sh" };
+	assert.match(shellWriteBlock("bash -c 'git status'", taintedBash) ?? "", /env startup/);
+	assert.equal(shellWriteBlock("bash -c 'git status'", helperEnv), undefined);
 });
 
 test("fabricExecWriteBlock allows read-only calls and string mentions, and blocks mutating Fabric, MCP, tools.call, and shell writes", () => {
@@ -697,9 +824,9 @@ test("fabricExecWriteBlock allows read-only calls and string mentions, and block
 		`await pi.bash({ cmd: 'git diff -- "$FILE"' })`,
 		'await pi.bash({ cmd: "git st\\\natus" })',
 		String.raw`await pi.bash({ cmd: "git st\\\natus" })`,
-		`await pi.bash({ cmd: 'curl -H "$HEADER" https://example.com' })`,
-		`await pi.bash({ cmd: 'curl --url "$URL"' })`,
-		`await pi.bash({ cmd: "tar -tzf archive.tar.gz && sort -rnk2,2 file" })`,
+		`await pi.bash({ cmd: 'curl -q -H "$HEADER" https://example.com' })`,
+		`await pi.bash({ cmd: 'curl --disable --url "$URL"' })`,
+		`await pi.bash({ cmd: "tar -tzf archive.tar.gz && sort -rnk2,2 file && sort -c file && sort -cu file" })`,
 		`await pi.bash({ cmd: "awk 'BEGIN {\\n  print \\\"header\\\"\\n  ok = 2 > 1\\n  print ok\\n}'" })`,
 		`const { read, grep } = pi; await read("a.ts"); await grep("foo", "src");`,
 		`const state = await pi.read("a.ts"); return { state, tools: 1 };`,
@@ -785,6 +912,14 @@ test("fabricExecWriteBlock allows read-only calls and string mentions, and block
 		['await pi.bash({ cmd: "tar -tf archive.tar --checkpoint-action=exec=id" })', /tar write/],
 		['await pi.bash({ cmd: "sort --compress-program=sh file" })', /compress-program/],
 		['await pi.bash({ cmd: "python3 -v" })', /python3 inside fabric_exec is off/],
+		['await pi.bash({ cmd: "make test" })', /make inside fabric_exec is off/],
+		['await pi.bash({ cmd: "python3.12 -c 1" })', /python3\.12 inside fabric_exec is off/],
+		['await pi.bash({ cmd: \'curl -q -H "$@" https://example.com\' })', /curl write/],
+		['await pi.bash({ cmd: \'curl -q -H "${arr[@]}" https://example.com\' })', /curl write/],
+		['await pi.bash({ cmd: \'curl -H "$HEADER" https://example.com\' })', /curl write/],
+		['await pi.bash({ cmd: \'TAR_OPTIONS="--checkpoint-action=exec=id" tar -tf archive.tar\' })', /TAR_OPTIONS=/],
+		['await pi.bash({ cmd: \'env TAR_OPTIONS="--checkpoint-action=exec=id" tar -tf archive.tar\' })', /TAR_OPTIONS=/],
+		['await pi.bash({ cmd: getCmd() })', /dynamic pi\.bash/],
 		// Finding 1: mutating Fabric actions rejected at Layer 2.
 		[`await agents.export({ id: "a1" })`, /agents\.export/],
 		[`await state.verify({})`, /state\.verify/],

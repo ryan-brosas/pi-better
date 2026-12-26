@@ -8,6 +8,7 @@ import { getKeybindings, isKeyRelease, Loader, type TUI, type TuiAltScreen, type
 import {
 	BRIEF_MARK,
 	buildBriefTask,
+	buildHelperEnv,
 	buildHelperTask,
 	expandPromptCommand,
 	extractFabricInlineBriefs,
@@ -73,10 +74,8 @@ function askHelper(cwd: string, sessionFile: string | undefined, modelArgs: stri
 		script && !script.startsWith("/$bunfs/root/") && existsSync(script) ? [process.execPath, script]
 		: /^(node|bun)(\.exe)?$/.test(basename(process.execPath).toLowerCase()) ? ["pi"]
 		: [process.execPath];
-	// Strip Reflex/Herdr pane identifiers so reflex-gate.ts stays inert and pi-fabric does not collide with the parent pane.
-	const helperEnv: NodeJS.ProcessEnv = { ...process.env, [HELPER_ENV]: "1" };
-	delete helperEnv.HC_TERMINAL_ID;
-	delete helperEnv.HERDR_PANE_ID;
+	// Strip Reflex/Herdr pane identifiers and option-injecting config env vars so helpers stay isolated and read-only.
+	const helperEnv: NodeJS.ProcessEnv = buildHelperEnv(process.env);
 	let child: ChildProcessByStdio<null, Readable, Readable>;
 	try {
 		child = spawn(command, [...prefix, ...args], { cwd, stdio: ["ignore", "pipe", "pipe"], env: helperEnv });

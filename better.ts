@@ -1,4 +1,5 @@
 import {
+	buildHelperEnv,
 	buildHelperFabricHostPolicy,
 	FABRIC_HOST_POLICY_EVENT,
 	fabricExecWriteBlock,
@@ -15,6 +16,7 @@ import {
 } from "./guard.ts";
 
 export {
+	buildHelperEnv,
 	buildHelperFabricHostPolicy,
 	FABRIC_HOST_POLICY_EVENT,
 	fabricExecWriteBlock,
