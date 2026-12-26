@@ -3,15 +3,24 @@ import { test } from "node:test";
 import {
 	buildBriefTask,
 	buildHelperTask,
+	expandPromptCommand,
+	extractFabricInlineBriefs,
 	extractHcRunBrief,
+	replaceFabricInlineBriefs,
+	replyProgress,
 	fabricExecWriteBlock,
 	helperExitError,
 	helperModelArgs,
 	helperToolBlock,
 	isReadOnlyFabricRef,
+	parseBetterMode,
 	parseMarkedPrompt,
+	parseTemplateArgs,
+	parseTemplateFrontmatter,
 	replaceHcRunBrief,
 	shellMutatingCommand,
+	shouldGateActorBriefs,
+	substituteTemplateArgs,
 } from "./better.ts";
 
 test("buildHelperTask names the given prompt, or the current task when none is given", () => {
@@ -22,7 +31,7 @@ test("buildHelperTask names the given prompt, or the current task when none is g
 	assert.match(buildHelperTask("METHOD", ""), /deepen the task in progress/);
 });
 
-test("buildBriefTask formats a subagent brief check with 3 questions", () => {
+test("buildBriefTask formats a delegated brief check with 3 questions", () => {
 	const task = buildBriefTask("CHECK", "fix src/a.ts");
 	assert.ok(task.startsWith("CHECK"));
 	assert.match(task, /## Brief to check\n\nfix src\/a\.ts/);
@@ -55,6 +64,16 @@ test("the helper runs on the chat's model and thinking level unless settings pin
 	assert.throws(() => helperModelArgs("opus", "openai/gpt-5", "low"), /"better" in settings.json must be an object/);
 	assert.throws(() => helperModelArgs(["x/y"], "openai/gpt-5", "low"), /"better" in settings.json must be an object/);
 	assert.throws(() => helperModelArgs({ thinking: "hihg" }, "openai/gpt-5", "low"), /"better.thinking" in settings.json must be one of off, minimal/);
+	assert.deepEqual(helperModelArgs({ gateActorBriefs: true }, "openai/gpt-5", "low"), ["--model", "openai/gpt-5", "--thinking", "low"]);
+	assert.deepEqual(helperModelArgs({ gateActorBriefs: false, thinking: "high" }, "openai/gpt-5", "low"), ["--model", "openai/gpt-5", "--thinking", "high"]);
+	assert.throws(() => helperModelArgs({ gateActorBriefs: "yes" }, "openai/gpt-5", "low"), /"better\.gateActorBriefs" in settings\.json must be a boolean/);
+
+	assert.equal(shouldGateActorBriefs({ gateActorBriefs: true }), true);
+	assert.equal(shouldGateActorBriefs({ gateActorBriefs: false }), false);
+	assert.equal(shouldGateActorBriefs({ gateActorBriefs: "yes" }), false);
+	assert.equal(shouldGateActorBriefs(undefined), false);
+	assert.equal(shouldGateActorBriefs(null), false);
+	assert.equal(shouldGateActorBriefs([]), false);
 });
 
 test("the helper may only call read-only tools, including fabric_exec, fovea, contour and web search", () => {
@@ -78,7 +97,7 @@ test("the helper may only call read-only tools, including fabric_exec, fovea, co
 		assert.equal(helperToolBlock(tool, ["read", "bash", "fabric_exec"]), undefined);
 	}
 	assert.match(helperToolBlock("edit", ["read", "bash", "edit", "write"])!.reason, /edit is off\. Use read, bash\.$/);
-	assert.equal(helperToolBlock("subagent", ["read", "bash"])?.block, true);
+	assert.equal(helperToolBlock("custom_mutator", ["read", "bash"])?.block, true);
 	assert.equal(helperToolBlock("openai_image", ["read", "fabric_exec"])?.block, true);
 });
 
@@ -219,7 +238,7 @@ test("fabric_exec guard allows read-only calls, regexes, and string mentions, an
 		fabricExecWriteBlock(`
 			// Check where pi.edit, state.transition, and hc run are used
 			const re = /['"]hc run['"]/;
-			const a = await pi.read("/home/utopia/.pi/agent/fabric.json");
+			const a = await pi.read("~/.pi/agent/fabric.json");
 			const b = await pi.grep("hc run", "src");
 			const c = await pi.bash({ cmd: "rg 'hc run' agent/ && hc --json ls --all && hc file read README.md && hc server status && hc machine ls && herdr-app status", timeout: 10 });
 			const d = await extensions.fovea_focus({ symbol: "HerdrCoreTransport" });
@@ -388,13 +407,89 @@ test("extractHcRunBrief and replaceHcRunBrief handle /better-prefixed hc run bri
 	assert.ok(hit);
 	assert.equal(hit.brief, "fix the add() bug in src/math.ts");
 	assert.equal(hit.cwd, "/tmp/repo");
+	assert.equal(hit.remote, false);
 	const replaced = replaceHcRunBrief(cmd, hit, `Fix add() in src/math.ts and run 'bun test'`);
 	assert.equal(
 		replaced,
 		"timeout 30 hc --json run --bg --name fix-a --cwd=/tmp/repo builder 'Fix add() in src/math.ts and run '\\''bun test'\\'''",
 	);
 
+	// Remote --on spawns (VPS or Reflex lanes) omit remote --cwd so the local helper stays in the local repo.
+	const vpsHit = extractHcRunBrief(`hc run --on vps --cwd ~/remote/app --bg builder "/better check auth"`);
+	assert.ok(vpsHit);
+	assert.equal(vpsHit.remote, true);
+	assert.equal(vpsHit.cwd, undefined);
+	assert.equal(vpsHit.brief, "check auth");
+
+	const laneHit = extractHcRunBrief(`hc run --on=lane-alg-a --cwd ~/VCS/app-alg-a builder '/better check perf'`);
+	assert.ok(laneHit);
+	assert.equal(laneHit.remote, true);
+	assert.equal(laneHit.cwd, undefined);
+	assert.equal(laneHit.brief, "check perf");
+
 	// Unmarked hc run commands are untouched
 	assert.equal(extractHcRunBrief(`hc run --bg investigator "check src/math.ts"`), undefined);
 	assert.equal(extractHcRunBrief(`rg 'hc run' agent/AGENTS.md`), undefined);
+});
+
+test("prompt template frontmatter, quoting, substitution, and command expansion match Pi rules", () => {
+	const raw = `---
+description: Ship work
+better: boomerang
+---
+Base: \${1:-main} | Rest: \${@:2} | All: \$@`;
+	const parsed = parseTemplateFrontmatter(raw);
+	assert.equal(parsed.frontmatter.description, "Ship work");
+	assert.equal(parsed.frontmatter.better, "boomerang");
+	assert.equal(parseBetterMode(parsed.frontmatter.better), "better-boomerang");
+	assert.equal(parseBetterMode("background"), "better");
+	assert.equal(parseBetterMode("true"), "better");
+	assert.equal(parseBetterMode("brief"), "better-brief");
+	assert.equal(parseBetterMode("false"), undefined);
+
+	assert.deepEqual(parseTemplateArgs(`"release branch" doesn't "say \\"hi\\""`), ["release branch", "doesn't", 'say "hi"']);
+	// Non-recursive substitution: $1 inside arg value must stay literal
+	assert.equal(substituteTemplateArgs("A=$1 B=$2 C=${3:-def} S=${@:2:1}", ["$2", "two"]), "A=$2 B=two C=def S=two");
+
+	const cmds = [
+		{ name: "zen-ship", source: "prompt", sourceInfo: { path: "/tmp/zen-ship.md" } },
+		{ name: "better", source: "extension", sourceInfo: { path: "/tmp/better.ts" } },
+	];
+	const files: Record<string, string> = { "/tmp/zen-ship.md": raw };
+	const hit = expandPromptCommand('/zen-ship develop "fix auth"', cmds, (p) => files[p]);
+	assert.deepEqual(hit, {
+		templateName: "zen-ship",
+		expanded: "Base: develop | Rest: fix auth | All: develop fix auth",
+		betterMode: "better-boomerang",
+	});
+	// Extension commands and unknown /names are not expanded as prompt templates
+	assert.equal(expandPromptCommand("/better hi", cmds, (p) => files[p]), undefined);
+	assert.equal(expandPromptCommand("/unknown hi", cmds, (p) => files[p]), undefined);
+});
+
+test("extractFabricInlineBriefs and replaceFabricInlineBriefs handle inline task/message briefs and nested hc run calls", () => {
+	const code = [
+		"// task: '/better ignored comment'",
+		`await pi.grep("/better ignored grep", "index.ts");`,
+		`await agents.spawn({ name: "w1", task: "/better fix guard.ts" });`,
+		`await pi.bash({ cmd: "hc --json run --bg --cwd /tmp/proj builder '/better check auth'" });`,
+	].join("\n");
+	const matches = extractFabricInlineBriefs(code);
+	assert.equal(matches.length, 2);
+	assert.equal(matches[0].kind, "task");
+	assert.equal(matches[0].brief, "fix guard.ts");
+	assert.equal(matches[1].kind, "hc-run");
+	assert.equal(matches[1].brief, "check auth");
+	assert.equal(matches[1].cwd, "/tmp/proj");
+
+	const rewritten = replaceFabricInlineBriefs(code, matches, ["Fix guard.ts with test.", "Check auth in src/auth.ts."]);
+	assert.match(rewritten, /await pi\.grep\("\/better ignored grep", "index\.ts"\);/);
+	assert.match(rewritten, /task: "Fix guard\.ts with test\."/);
+	assert.match(rewritten, /hc --json run --bg --cwd \/tmp\/proj builder 'Check auth in src\/auth\.ts\.'/);
+});
+
+test("replyProgress respects maxQuestions for both /better (4) and /better-brief (3)", () => {
+	assert.deepEqual(replyProgress("(1) a\n(2) b\n(3) c\n(4) stray"), { answered: 4, writingPrompt: false });
+	assert.deepEqual(replyProgress("(1) a\n(2) b\n(3) c\n(4) stray", 3), { answered: 3, writingPrompt: false });
+	assert.deepEqual(replyProgress("(1) a\n(2) b\n(3) c\n\n<improved-prompt>\nok", 3), { answered: 3, writingPrompt: true });
 });

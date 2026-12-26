@@ -12,6 +12,11 @@
   "files": [
     "index.ts",
     "better.ts",
+    "guard.ts",
+    "verify-rewrite.ts",
+    "contract-audit.ts",
+    "fabric-provider.ts",
+    "skills",
     "helper.md",
     "brief.md",
     "README.md",
@@ -19,8 +24,10 @@
     "LICENSE"
   ],
   "scripts": {
-    "test": "node --test better.test.ts progress.test.ts subagent-brief.test.ts",
-    "typecheck": "tsc -p tsconfig.json"
+    "test": "node --test better.test.ts guard.test.ts verify-rewrite.test.ts contract-audit.test.ts fabric-provider.test.ts progress.test.ts brief-hooks.test.ts",
+    "typecheck": "tsc -p tsconfig.json",
+    "eval": "node evals/run.ts",
+    "verify": "npm test && npm run typecheck && npm run eval"
   },
   "devDependencies": {
     "typescript": "^5.8.3"
@@ -32,6 +39,9 @@
   "pi": {
     "extensions": [
       "./index.ts"
+    ],
+    "skills": [
+      "./skills"
     ]
   }
 }

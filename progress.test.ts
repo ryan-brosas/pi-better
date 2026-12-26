@@ -78,6 +78,8 @@ test("each tool shows as one short line: the real command, path, fabric_exec dis
 		["fabric_exec", { display: { name: "Check fabric.json" }, code: "return await pi.read('x')" }, "Check fabric.json"],
 		["fabric_exec", { display: "Inspect hc state", code: "return 1" }, "Inspect hc state"],
 		["fabric_exec", { code: "return await extensions.fovea_focus({ symbol: 'Foo' })" }, "extensions.fovea_focus"],
+		["codemode", { display: { name: "Read guard" }, code: "return await pi.read('guard.ts')" }, "Read guard"],
+		["codemode", { code: "return await pi.read('guard.ts')" }, "pi.read"],
 		["fovea_focus", { symbol: "HerdrCore" }, "fovea_focus HerdrCore"],
 		["contour_review", { root: project }, "contour_review ."],
 		["web_search", { query: "pi-better depth" }, "web_search pi-better depth"],
@@ -145,7 +147,7 @@ test("/better returns at once while the agent is busy, and its prompt lands abov
 	}),
 );
 
-test("/better-brief checks a worker brief with brief.md and places it in the input box", { timeout: 10_000 }, () =>
+test("/better-brief checks a delegated brief with brief.md and places it in the input box", { timeout: 10_000 }, () =>
 	withFakeHelper(async ({ dir, session, gate, helperArgs }) => {
 		const commands: Record<string, any> = {};
 		extension({ registerCommand: (name: string, command: any) => (commands[name] = command), on() {}, getSettings: () => ({}), appendEntry() {}, sendMessage() {} } as any);
@@ -207,5 +209,91 @@ test("the first Esc cancels /better even while the agent is busy, and the next E
 
 		press("\x1b");
 		assert.equal(piEscapes, 2, "after the run, Esc is Pi's");
+	}),
+);
+
+test("the /better-brief widget shows 3 brief-check steps and 5 meter cells", () => {
+	const widget = new HelperProgress({ requestRender() {} } as any, theme, ["/tmp/repo"], Date.now(), "better-brief");
+	try {
+		const frames: string[] = [];
+		const pushText = (delta: string) => {
+			widget.apply({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta } } as any);
+			frames.push(plain(widget.render(100)[0]));
+		};
+		frames.push(plain(widget.render(100)[0]));
+		widget.apply({ type: "message_start", message: { role: "assistant" } } as any);
+		pushText("(1) Missing cwd\n");
+		pushText("(2) index.ts:10 ok\n");
+		pushText("(3) Run npm test\n");
+		pushText("\n<improved-prompt>\nChecked brief.\n</improved-prompt>");
+
+		assert.match(frames[0], /^ [▰▱]▱{4}  Reading your code and files/);
+		assert.match(frames[1], /Finding missing context \(1 of 3\)/);
+		assert.match(frames[2], /Checking paths, symbols, and commands \(2 of 3\)/);
+		assert.match(frames[3], /Finding the real done check \(3 of 3\)/);
+		assert.match(frames[4], /^ ▰{4}[▰▱]  Writing your checked brief/);
+		assert.match(plain(widget.render(50)[0]), /Writing brief/);
+	} finally {
+		widget.dispose();
+	}
+});
+
+test("/better records usage and verification and warns on missing paths and prompt-cache misses", { timeout: 10_000 }, () =>
+	withFakeHelper(async ({ dir, session, gate }) => {
+		const prevReply = process.env.PI_BETTER_TEST_REPLY;
+		const prevUsage = process.env.PI_BETTER_TEST_USAGE;
+		process.env.PI_BETTER_TEST_REPLY =
+			"(1) a\n(2) b\n(3) c\n(4) d\n\n<improved-prompt>\nInspect `src/does-not-exist.ts` and run `npm test`.\n</improved-prompt>";
+		process.env.PI_BETTER_TEST_USAGE = JSON.stringify({ input: 3200, output: 120, cacheRead: 0, cacheWrite: 0 });
+		try {
+			const commands: Record<string, any> = {};
+			const entries: Array<{ type: string; data: any }> = [];
+			const notices: Array<{ message: string; level: string }> = [];
+			extension({
+				registerCommand: (name: string, command: any) => (commands[name] = command),
+				on() {},
+				getSettings: () => ({}),
+				appendEntry: (type: string, data: unknown) => entries.push({ type, data }),
+				sendMessage() {},
+			} as any);
+			let done!: () => void;
+			const settled = new Promise<void>((resolve) => (done = resolve));
+			const ui = {
+				setWidget: (_key: string, factory?: unknown) => {
+					if (factory === undefined) done();
+				},
+				notify: (message: string, level: string) => {
+					notices.push({ message, level });
+				},
+				onTerminalInput: () => () => {},
+				getEditorText: () => "",
+				setEditorText() {},
+			};
+			const ctx = {
+				hasUI: true,
+				mode: "tui",
+				cwd: dir,
+				model: { provider: "p", id: "m" },
+				thinkingLevel: "low",
+				isIdle: () => true,
+				sessionManager: { getSessionFile: () => session },
+				ui,
+			};
+
+			writeFileSync(gate, "");
+			await commands.better.handler("fix src/real.ts", ctx);
+			await settled;
+			assert.equal(entries.length, 1);
+			assert.deepEqual(entries[0].data.verification.missingPaths, ["src/does-not-exist.ts"]);
+			assert.equal(entries[0].data.usage.totalInput, 3200);
+			assert.equal(entries[0].data.usage.cacheRead, 0);
+			assert.ok(notices.some((n) => n.level === "warning" && /src\/does-not-exist\.ts/.test(n.message)));
+			assert.ok(notices.some((n) => n.level === "warning" && /missed the prompt cache/i.test(n.message)));
+		} finally {
+			if (prevReply === undefined) delete process.env.PI_BETTER_TEST_REPLY;
+			else process.env.PI_BETTER_TEST_REPLY = prevReply;
+			if (prevUsage === undefined) delete process.env.PI_BETTER_TEST_USAGE;
+			else process.env.PI_BETTER_TEST_USAGE = prevUsage;
+		}
 	}),
 );
