@@ -387,9 +387,16 @@ test("shellWriteBlock allows read-only shell inspection and blocks writes, redir
 		"sed 's/foo/bar/g' README.md",
 		"sed -E '/foo/s/a;b/c;d/g' README.md",
 		"sed -n -e '1,5p' -",
+		"sed -ne '1,5p' README.md",
+		"sed -nEe '1,5p' README.md",
+		"sed -n '1,5p' -- -i.txt",
+		'sed -n "1,5p" README.md',
 		"awk -F: 'NR>=10 && NR<=20 { print NR, $1 }' file",
 		"awk '/foo|bar/ { if (NF > 2) print $1 }' file",
 		"awk '{ print (a > b) }' file",
+		"awk -v pat=\"$PAT\" '$0 ~ pat { print $1 }' file",
+		"awk 'BEGIN {\n  print \"header\"\n  ok = 2 > 1\n  print ok\n}'",
+		"awk 'BEGIN {\n  print\n  ok = 2 > 1\n  print ok\n}'",
 		"awk '{ print $1 }' -",
 	];
 	for (const cmd of allowed) {
@@ -534,6 +541,24 @@ test("shellWriteBlock allows read-only shell inspection and blocks writes, redir
 		["ed file", /^ed$/],
 		["sponge file", /^sponge$/],
 		["split -l 10 file", /^split$/],
+		// Pass 4: dynamically expanded shell scripts, replacements, options, and xargs subcommands fail closed.
+		['awk "$PROG" README.md', /^awk$/],
+		['awk "BEGIN { $CODE }" README.md', /^awk$/],
+		['awk -e "$PROG" README.md', /^awk$/],
+		['awk --source="$PROG" README.md', /^awk$/],
+		["awk $'BEGIN { system(\"id\") }' README.md", /^awk$/],
+		['sed "$SCRIPT" README.md', /^sed$/],
+		['sed "s/a/$REPL/g" README.md', /^sed$/],
+		['sed -ne "$SCRIPT" README.md', /^sed$/],
+		['sed -e "$SCRIPT" README.md', /^sed$/],
+		['sed --expression="$SCRIPT" README.md', /^sed$/],
+		['sed "1,5p" "$OPT" README.md', /^sed$/],
+		['bash -c "$CMD"', /^bash$/],
+		['sh -c "git $SUB"', /^sh$/],
+		["bash -c $'rm\x20/tmp/x'", /^bash$/],
+		['xargs sed "$SCRIPT"', /^sed$/],
+		['xargs "$CMD"', /variable command/],
+		['env "$CMD" README.md', /variable command/],
 	];
 	for (const [cmd, expected] of blocked) {
 		assert.match(shellWriteBlock(cmd) ?? "", expected, `expected shell write blocked for: ${cmd}`);
@@ -559,6 +584,8 @@ test("fabricExecWriteBlock allows read-only calls and string mentions, and block
 		`await tools.call({ ref: "tasks.list", args: { ref: "nested" } })`,
 		`await tools.call({ ref: "tasks.list", })`,
 		`await pi.bash({ cmd: "echo 'rm -rf /' && printf ok 2>&1" })`,
+		`await pi.bash({ cmd: "sed -ne '1,5p' README.md" })`,
+		`await pi.bash({ cmd: "awk 'BEGIN {\\n  print \\\"header\\\"\\n  ok = 2 > 1\\n  print ok\\n}'" })`,
 		`const { read, grep } = pi; await read("a.ts"); await grep("foo", "src");`,
 		`const state = await pi.read("a.ts"); return { state, tools: 1 };`,
 	];
@@ -615,6 +642,10 @@ test("fabricExecWriteBlock allows read-only calls and string mentions, and block
 		[`await pi.bash({ cmd: "sed 's/a/b/e' file" })`, /sed inside fabric_exec is off/],
 		['await pi.bash({ cmd: `awk \'{ print $1 > "/tmp/out" }\' file` })', /awk inside fabric_exec is off/],
 		['await pi.bash({ cmd: `awk \'BEGIN { system("id") }\'` })', /awk inside fabric_exec is off/],
+		['await pi.bash({ cmd: `awk "$PROG" README.md` })', /awk inside fabric_exec is off/],
+		['await pi.bash({ cmd: `sed "s/a/$REPL/g" README.md` })', /sed inside fabric_exec is off/],
+		['await pi.bash({ cmd: `sed -ne "$SCRIPT" README.md` })', /sed inside fabric_exec is off/],
+		['await pi.bash({ cmd: `sh -c "$CMD"` })', /sh inside fabric_exec is off/],
 		// Finding 1: mutating Fabric actions rejected at Layer 2.
 		[`await agents.export({ id: "a1" })`, /agents\.export/],
 		[`await state.verify({})`, /state\.verify/],

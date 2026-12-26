@@ -625,9 +625,14 @@ function splitShellSegments(command: string): string[] {
 	return segments;
 }
 
-function tokenizeSegment(segment: string): string[] {
-	const tokens: string[] = [];
+type ShellToken = { value: string; dynamic: boolean };
+type ShellInvocation = { bin: string; binDynamic: boolean; args: string[]; argDynamic: boolean[] };
+
+function tokenizeSegment(segment: string): ShellToken[] {
+	const tokens: ShellToken[] = [];
 	let cur = "";
+	let curDynamic = false;
+	let hasToken = false;
 	let quote: "'" | '"' | null = null;
 	for (let i = 0; i < segment.length; i++) {
 		const ch = segment[i];
@@ -638,33 +643,48 @@ function tokenizeSegment(segment: string): string[] {
 		}
 		if (quote === '"') {
 			if (ch === "\\" && i + 1 < segment.length) {
-				cur += segment[i + 1];
+				const next = segment[i + 1];
+				cur += /[$"`\\\n]/.test(next) ? next : `\\${next}`;
 				i++;
 				continue;
 			}
-			if (ch === '"') quote = null;
-			else cur += ch;
+			if (ch === '"') {
+				quote = null;
+				continue;
+			}
+			if (ch === "$" && i + 1 < segment.length && /[A-Za-z_0-9{*@#?$!(-]/.test(segment[i + 1])) {
+				curDynamic = true;
+			}
+			cur += ch;
 			continue;
 		}
 		if (ch === "\\" && i + 1 < segment.length) {
+			hasToken = true;
 			cur += segment[i + 1];
 			i++;
 			continue;
 		}
 		if (ch === "'" || ch === '"') {
+			hasToken = true;
 			quote = ch;
 			continue;
 		}
 		if (/\s/.test(ch)) {
-			if (cur) {
-				tokens.push(cur);
+			if (hasToken) {
+				tokens.push({ value: cur, dynamic: curDynamic });
 				cur = "";
+				curDynamic = false;
+				hasToken = false;
 			}
 			continue;
 		}
+		hasToken = true;
+		if (ch === "$" && i + 1 < segment.length && /[A-Za-z_0-9{*@#?$!('"-]/.test(segment[i + 1])) {
+			curDynamic = true;
+		}
 		cur += ch;
 	}
-	if (cur) tokens.push(cur);
+	if (hasToken) tokens.push({ value: cur, dynamic: curDynamic });
 	return tokens;
 }
 
@@ -805,31 +825,43 @@ function unwrapWrapperCommand(cmd: string, tokens: readonly string[], start: num
 	return undefined;
 }
 
-function parseShellInvocation(segment: string): { bin: string; args: string[] } | undefined {
-	const tokens = tokenizeSegment(segment);
+function invocationFromTokens(tokens: readonly ShellToken[]): ShellInvocation | undefined {
+	const values = tokens.map((t) => t.value);
 	let idx = 0;
 	while (idx < tokens.length) {
-		const tok = tokens[idx];
+		const tok = values[idx];
 		if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tok)) {
 			idx++;
 			continue;
 		}
-		if (tok === "!" && idx + 1 < tokens.length) {
+		if (tok === "!" && !tokens[idx].dynamic && idx + 1 < tokens.length) {
 			idx++;
 			continue;
 		}
-		const cmd = tok.split("/").pop() || tok;
-		const nextIdx = unwrapWrapperCommand(cmd, tokens, idx + 1);
-		if (nextIdx !== undefined) {
-			idx = nextIdx;
-			continue;
+		if (!tokens[idx].dynamic) {
+			const cmd = tok.split("/").pop() || tok;
+			const nextIdx = unwrapWrapperCommand(cmd, values, idx + 1);
+			if (nextIdx !== undefined) {
+				idx = nextIdx;
+				continue;
+			}
 		}
 		break;
 	}
 	const rawBin = tokens[idx];
 	if (!rawBin) return undefined;
-	const bin = rawBin.split("/").pop() || rawBin;
-	return { bin, args: tokens.slice(idx + 1) };
+	const bin = rawBin.value.split("/").pop() || rawBin.value;
+	const rest = tokens.slice(idx + 1);
+	return {
+		bin,
+		binDynamic: rawBin.dynamic,
+		args: rest.map((t) => t.value),
+		argDynamic: rest.map((t) => t.dynamic),
+	};
+}
+
+function parseShellInvocation(segment: string): ShellInvocation | undefined {
+	return invocationFromTokens(tokenizeSegment(segment));
 }
 
 function checkHcInvocation(args: readonly string[]): string | undefined {
@@ -1038,16 +1070,17 @@ const XARGS_VALUE_FLAGS = new Set([
 	"--eof",
 ]);
 
-function extractPosixShellScript(args: readonly string[]): string | undefined {
+function extractPosixShellScript(args: readonly string[], argDynamic?: readonly boolean[]): string | undefined {
 	let i = 0;
 	while (i < args.length) {
+		if (argDynamic?.[i]) return undefined;
 		const arg = args[i];
 		if (/^-[euxlp]+$/.test(arg)) {
 			i++;
 			continue;
 		}
 		if (/^-[euxlp]*c$/.test(arg)) {
-			if (i + 1 === args.length - 1 && args[i + 1].length > 0) return args[i + 1];
+			if (i + 1 === args.length - 1 && args[i + 1].length > 0 && !argDynamic?.[i + 1]) return args[i + 1];
 			return undefined;
 		}
 		return undefined;
@@ -1059,14 +1092,14 @@ function isVersionOrHelpOnly(args: readonly string[]): boolean {
 	return args.length > 0 && args.every((arg) => arg === "--version" || arg === "--help" || arg === "-h");
 }
 
-function shellControlInvocation(inv: { bin: string; args: string[] }): string | undefined {
+function shellControlInvocation(inv: ShellInvocation): string | undefined {
 	if (inv.bin === "hc") return checkHcInvocation(inv.args);
 	if (inv.bin === "herdr-app") return checkHerdrAppInvocation(inv.args);
 	if (inv.bin === "reflex") return checkReflexInvocation(inv.args);
 	if (inv.bin === "ovnfs") return checkOvnfsInvocation(inv.args);
 	if (inv.bin === "supercomputer") return checkSupercomputerInvocation(inv.args);
 	if (POSIX_SHELL_BINS.has(inv.bin)) {
-		const script = extractPosixShellScript(inv.args);
+		const script = extractPosixShellScript(inv.args, inv.argDynamic);
 		if (script) return shellMutatingCommand(script);
 	}
 	if (inv.bin === "eval" && inv.args.length > 0) return shellMutatingCommand(inv.args.join(" "));
@@ -1282,27 +1315,31 @@ function isReadOnlySedScript(script: string): boolean {
 	return parts.every(isReadOnlySedSubcommand);
 }
 
-function checkSedInvocation(bin: string, args: readonly string[]): string | undefined {
-	if (isVersionOrHelpOnly(args)) return undefined;
-	if (args.some((arg) => arg === "-i" || arg.startsWith("-i") || arg.startsWith("--in-place"))) return `${bin} -i`;
+function checkSedInvocation(bin: string, args: readonly string[], argDynamic: readonly boolean[]): string | undefined {
+	if (isVersionOrHelpOnly(args) && argDynamic.every((d) => !d)) return undefined;
+	const ddIdx = args.indexOf("--");
+	const preDash = ddIdx === -1 ? args : args.slice(0, ddIdx);
+	if (preDash.some((arg) => arg === "-i" || arg.startsWith("-i") || arg.startsWith("--in-place"))) return `${bin} -i`;
 	const scripts: string[] = [];
 	let sawDoubleDash = false;
 	let i = 0;
 	while (i < args.length && args[i].startsWith("-")) {
 		const arg = args[i];
 		if (arg === "--") {
+			if (argDynamic[i]) return bin;
 			sawDoubleDash = true;
 			i++;
 			break;
 		}
 		if (arg === "-") break;
 		if (arg === "-f" || arg === "--file" || arg.startsWith("--file=") || /^-[nEru]*f/.test(arg)) return `${bin} -f`;
+		if (argDynamic[i]) return bin;
 		if (["-n", "--quiet", "--silent", "-E", "-r", "--regexp-extended", "-u", "--unbuffered"].includes(arg) || /^-[nEru]+$/.test(arg)) {
 			i++;
 			continue;
 		}
-		if (arg === "-e" || arg === "--expression") {
-			if (i + 1 >= args.length) return bin;
+		if (arg === "-e" || arg === "--expression" || /^-[nEru]+e$/.test(arg)) {
+			if (i + 1 >= args.length || argDynamic[i + 1]) return bin;
 			scripts.push(args[i + 1]);
 			i += 2;
 			continue;
@@ -1321,14 +1358,15 @@ function checkSedInvocation(bin: string, args: readonly string[]): string | unde
 		return bin;
 	}
 	if (scripts.length === 0) {
-		if (i >= args.length) return bin;
+		if (i >= args.length || argDynamic[i]) return bin;
 		scripts.push(args[i]);
 		i++;
 	}
 	if (!sawDoubleDash) {
 		for (let j = i; j < args.length; j++) {
-			if (args[j] === "--") break;
+			if (args[j] === "--" && !argDynamic[j]) break;
 			if (args[j].length > 1 && args[j].startsWith("-")) return bin;
+			if (argDynamic[j] && (args[j].startsWith("$") || args[j].startsWith("-"))) return bin;
 		}
 	}
 	return scripts.every(isReadOnlySedScript) ? undefined : bin;
@@ -1340,6 +1378,7 @@ const AWK_REGEX_FOLLOW_KEYWORDS = new Set(["return", "if", "while", "for", "in",
 function isReadOnlyAwkProgram(prog: string): boolean {
 	if (!prog.trim()) return false;
 	let inPrint = false;
+	let continuesLine = false;
 	let parenDepth = 0;
 	let pendingCondKeyword = false;
 	const condParenStack: boolean[] = [];
@@ -1352,7 +1391,10 @@ function isReadOnlyAwkProgram(prog: string): boolean {
 			continue;
 		}
 		if (/\s/.test(ch)) {
-			if (ch === "\n") expectRegex = true;
+			if (ch === "\n") {
+				if (!continuesLine && parenDepth === 0) inPrint = false;
+				expectRegex = true;
+			}
 			i++;
 			continue;
 		}
@@ -1362,6 +1404,7 @@ function isReadOnlyAwkProgram(prog: string): boolean {
 		}
 		if (ch === '"') {
 			pendingCondKeyword = false;
+			continuesLine = false;
 			i++;
 			let closed = false;
 			while (i < prog.length) {
@@ -1382,6 +1425,7 @@ function isReadOnlyAwkProgram(prog: string): boolean {
 		}
 		if (ch === "/" && expectRegex) {
 			pendingCondKeyword = false;
+			continuesLine = false;
 			i++;
 			let closed = false;
 			let inClass = false;
@@ -1409,6 +1453,7 @@ function isReadOnlyAwkProgram(prog: string): boolean {
 			pendingCondKeyword = false;
 			if (prog[i + 1] === "|") {
 				i += 2;
+				continuesLine = true;
 				expectRegex = true;
 				continue;
 			}
@@ -1419,12 +1464,14 @@ function isReadOnlyAwkProgram(prog: string): boolean {
 			if (prog[i + 1] === ">") return false;
 			if (inPrint && parenDepth === 0) return false;
 			i += prog[i + 1] === "=" ? 2 : 1;
+			continuesLine = true;
 			expectRegex = true;
 			continue;
 		}
 		if (ch === ";" || ch === "{" || ch === "}") {
 			pendingCondKeyword = false;
 			inPrint = false;
+			continuesLine = false;
 			expectRegex = true;
 			i++;
 			continue;
@@ -1433,6 +1480,7 @@ function isReadOnlyAwkProgram(prog: string): boolean {
 			parenDepth++;
 			condParenStack.push(pendingCondKeyword);
 			pendingCondKeyword = false;
+			continuesLine = true;
 			expectRegex = true;
 			i++;
 			continue;
@@ -1441,7 +1489,9 @@ function isReadOnlyAwkProgram(prog: string): boolean {
 			pendingCondKeyword = false;
 			parenDepth--;
 			if (parenDepth < 0) return false;
-			expectRegex = condParenStack.pop() ?? false;
+			const wasCond = condParenStack.pop() ?? false;
+			continuesLine = wasCond;
+			expectRegex = wasCond;
 			i++;
 			continue;
 		}
@@ -1453,8 +1503,10 @@ function isReadOnlyAwkProgram(prog: string): boolean {
 			pendingCondKeyword = AWK_COND_KEYWORDS.has(word);
 			if (word === "print" || word === "printf") {
 				inPrint = true;
+				continuesLine = false;
 				expectRegex = true;
 			} else {
+				continuesLine = word === "in" || word === "else" || word === "do";
 				expectRegex = AWK_REGEX_FOLLOW_KEYWORDS.has(word);
 			}
 			i = j;
@@ -1463,10 +1515,12 @@ function isReadOnlyAwkProgram(prog: string): boolean {
 		pendingCondKeyword = false;
 		if (/[0-9]/.test(ch)) {
 			while (i < prog.length && /[0-9.]/.test(prog[i])) i++;
+			continuesLine = false;
 			expectRegex = false;
 			continue;
 		}
 		if (ch === "$" || ch === "]" || (ch === "+" && prog[i + 1] === "+") || (ch === "-" && prog[i + 1] === "-")) {
+			continuesLine = ch === "$";
 			expectRegex = false;
 			i += ch === "+" || ch === "-" ? 2 : 1;
 			continue;
@@ -1482,26 +1536,28 @@ function isReadOnlyAwkProgram(prog: string): boolean {
 		} else {
 			i++;
 		}
+		continuesLine = true;
 		expectRegex = true;
 	}
 	return parenDepth === 0;
 }
 
-function checkAwkInvocation(bin: string, args: readonly string[]): string | undefined {
-	if (isVersionOrHelpOnly(args)) return undefined;
+function checkAwkInvocation(bin: string, args: readonly string[], argDynamic: readonly boolean[]): string | undefined {
+	if (isVersionOrHelpOnly(args) && argDynamic.every((d) => !d)) return undefined;
 	const programs: string[] = [];
 	let sawDoubleDash = false;
 	let i = 0;
 	while (i < args.length && args[i].startsWith("-")) {
 		const arg = args[i];
 		if (arg === "--") {
+			if (argDynamic[i]) return bin;
 			sawDoubleDash = true;
 			i++;
 			break;
 		}
 		if (arg === "-") break;
 		if (["-F", "--field-separator", "-v", "--assign"].includes(arg)) {
-			if (i + 1 >= args.length) return bin;
+			if (argDynamic[i] || i + 1 >= args.length) return bin;
 			i += 2;
 			continue;
 		}
@@ -1510,37 +1566,45 @@ function checkAwkInvocation(bin: string, args: readonly string[]): string | unde
 			continue;
 		}
 		if (arg === "-e" || arg === "--source") {
-			if (i + 1 >= args.length) return bin;
+			if (argDynamic[i] || i + 1 >= args.length || argDynamic[i + 1]) return bin;
 			programs.push(args[i + 1]);
 			i += 2;
 			continue;
 		}
 		if (arg.startsWith("--source=")) {
+			if (argDynamic[i]) return bin;
 			programs.push(arg.slice("--source=".length));
+			i++;
+			continue;
+		}
+		if (/^-e.+$/.test(arg)) {
+			if (argDynamic[i]) return bin;
+			programs.push(arg.slice(2));
 			i++;
 			continue;
 		}
 		return bin;
 	}
 	if (programs.length === 0) {
-		if (i >= args.length) return bin;
+		if (i >= args.length || argDynamic[i]) return bin;
 		programs.push(args[i]);
 		i++;
 	}
 	if (!sawDoubleDash) {
 		for (let j = i; j < args.length; j++) {
-			if (args[j] === "--") break;
+			if (args[j] === "--" && !argDynamic[j]) break;
 			if (args[j].length > 1 && args[j].startsWith("-")) return bin;
+			if (argDynamic[j] && (args[j].startsWith("$") || args[j].startsWith("-"))) return bin;
 		}
 	}
 	return programs.every(isReadOnlyAwkProgram) ? undefined : bin;
 }
 
-function checkShellWriteInvocation(inv: { bin: string; args: string[] }): string | undefined {
-	const { bin, args } = inv;
+function checkShellWriteInvocation(inv: ShellInvocation): string | undefined {
+	const { bin, args, argDynamic } = inv;
 	if (SHELL_WRITE_COMMANDS.has(bin)) return bin;
-	if (bin === "sed" || bin === "gsed") return checkSedInvocation(bin, args);
-	if (bin === "awk" || bin === "gawk" || bin === "mawk" || bin === "nawk") return checkAwkInvocation(bin, args);
+	if (bin === "sed" || bin === "gsed") return checkSedInvocation(bin, args, argDynamic);
+	if (bin === "awk" || bin === "gawk" || bin === "mawk" || bin === "nawk") return checkAwkInvocation(bin, args, argDynamic);
 	if ((bin === "perl" || bin === "ruby") && args.some((arg) => /^-[a-zA-Z]*i/.test(arg))) return `${bin} -i`;
 	if (bin === "find") {
 		const flag = args.find((arg) => ["-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf", "-fwrite", "-fls"].includes(arg));
@@ -1725,11 +1789,9 @@ export function shellWriteBlock(command: string): string | undefined {
 	if (grammar) return grammar;
 	const redirect = shellWriteRedirect(command);
 	if (redirect) return redirect;
-	for (const segment of splitShellSegments(command)) {
-		const inv = parseShellInvocation(segment);
-		if (!inv) continue;
+	const checkInvocation = (inv: ShellInvocation): string | undefined => {
 		if (SHELL_COMPOUND_KEYWORDS.has(inv.bin)) return `shell compound syntax ${inv.bin}`;
-		if (inv.bin.startsWith("$")) return `shell variable command ${inv.bin}`;
+		if (inv.binDynamic || inv.bin.startsWith("$")) return `shell variable command ${inv.bin}`;
 		if (inv.bin === "eval") {
 			if (inv.args.length > 0) {
 				const blocked = shellWriteBlock(inv.args.join(" "));
@@ -1738,12 +1800,10 @@ export function shellWriteBlock(command: string): string | undefined {
 			return "eval";
 		}
 		if (POSIX_SHELL_BINS.has(inv.bin)) {
-			if (isVersionOrHelpOnly(inv.args)) continue;
-			const script = extractPosixShellScript(inv.args);
+			if (isVersionOrHelpOnly(inv.args) && inv.argDynamic.every((d) => !d)) return undefined;
+			const script = extractPosixShellScript(inv.args, inv.argDynamic);
 			if (!script) return inv.bin;
-			const blocked = shellWriteBlock(script);
-			if (blocked) return blocked;
-			continue;
+			return shellWriteBlock(script);
 		}
 		if (BLOCKED_SHELL_BINS.has(inv.bin) || (inv.bin === "cmd" && inv.args.length > 0)) return inv.bin;
 		if (inv.bin === "xargs") {
@@ -1757,11 +1817,23 @@ export function shellWriteBlock(command: string): string | undefined {
 				idx += XARGS_VALUE_FLAGS.has(flag) && idx + 1 < inv.args.length ? 2 : 1;
 			}
 			if (idx < inv.args.length) {
-				const blocked = shellWriteBlock(inv.args.slice(idx).join(" "));
-				if (blocked) return blocked;
+				const subTokens = inv.args.slice(idx).map((value, k) => ({ value, dynamic: inv.argDynamic[idx + k] }));
+				const subInv = invocationFromTokens(subTokens);
+				if (subInv) {
+					const control = shellControlInvocation(subInv);
+					if (control) return control;
+					const blocked = checkInvocation(subInv);
+					if (blocked) return blocked;
+				}
 			}
+			return undefined;
 		}
-		const blocked = checkShellWriteInvocation(inv);
+		return checkShellWriteInvocation(inv);
+	};
+	for (const segment of splitShellSegments(command)) {
+		const inv = parseShellInvocation(segment);
+		if (!inv) continue;
+		const blocked = checkInvocation(inv);
 		if (blocked) return blocked;
 	}
 	return undefined;
