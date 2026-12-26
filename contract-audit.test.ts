@@ -159,16 +159,18 @@ test("agents.schedule uses jobKind (not schedule trigger kind) for actor_turn vs
 	assert.equal(actorTurn.briefField, "payload.message");
 }));
 
-test("job extraction matches Fabric payload-first precedence and job-kind brief selection", () => withDirectory((cwd) => {
+test("job extraction matches Fabric payload-first precedence, top-level cwd, and durable authority contracts", () => withDirectory((cwd) => {
 	mkdirSync(join(cwd, "nested"));
 	writeFileSync(join(cwd, "nested", "present.ts"), "");
+	writeFileSync(join(cwd, "root.ts"), "");
 
-	// Fabric normalizePayload preserves payload fields over top-level params.
+	// Fabric normalizePayload preserves payload fields over top-level params, while cwd is top-level only.
 	const payloadWins = audit(
 		cwd,
 		{
+			cwd: "nested",
 			task: "Read `present.ts` and run `npm test`.",
-			payload: { cwd: "nested", task: "Read `present.ts`." },
+			payload: { task: "Read `present.ts`." },
 		},
 		{ action: "agents.enqueue" },
 	);
@@ -176,16 +178,41 @@ test("job extraction matches Fabric payload-first precedence and job-kind brief 
 	assert.equal(payloadWins.effectiveCwd, join(cwd, "nested"));
 	finding(payloadWins, "missing_done_check");
 
+	// payload.cwd is ignored by Fabric and emits an advisory warning without shifting workspace checks.
+	const ignoredPayloadCwd = audit(
+		cwd,
+		{
+			payload: { cwd: "nested", task: "Read `root.ts` and run `npm test`." },
+		},
+		{ action: "agents.enqueue" },
+	);
+	assert.equal(ignoredPayloadCwd.ok, true);
+	assert.equal(ignoredPayloadCwd.effectiveCwd, cwd);
+	finding(ignoredPayloadCwd, "job_unsupported_payload_cwd", "warn");
+
 	const payloadMarker = audit(
 		cwd,
 		{
+			cwd: "nested",
 			prompt: "Read `present.ts` and run `npm test`.",
-			payload: { cwd: "nested", verify: "node --version", task: "/better fix it" },
+			payload: { verify: "node --version", task: "/better fix it" },
 		},
 		{ action: "agents.enqueue" },
 	);
 	assert.equal(payloadMarker.briefField, "payload.task");
 	finding(payloadMarker, "unchecked_better_marker");
+
+	// Non-string payload.task shadows top-level task and falls through to payload.prompt (matches normalizePayload).
+	const nullTaskFallback = audit(
+		cwd,
+		{
+			task: "Read `root.ts` and run `npm test`.",
+			payload: { task: null, prompt: "Read `root.ts`." },
+		},
+		{ action: "agents.enqueue" },
+	);
+	assert.equal(nullTaskFallback.briefField, "payload.prompt");
+	finding(nullTaskFallback, "missing_done_check");
 
 	// Effective payload.verify overrides top-level verify in both directions.
 	const payloadDisablesVerify = audit(
@@ -201,15 +228,38 @@ test("job extraction matches Fabric payload-first precedence and job-kind brief 
 	);
 	assert.deepEqual(codes(payloadEnablesVerify), []);
 
-	// Effective payload.readOnly overrides top-level readOnly.
-	assert.deepEqual(
-		codes(audit(cwd, { task: "Read-only inspection. Verify the result.", readOnly: false, payload: { readOnly: true } }, { action: "agents.enqueue" })),
-		[],
+	// Fabric daemon jobs do not propagate readOnly, writableRoots, deniedReadRoots, or shell.
+	const unsupportedJobReadOnly = audit(
+		cwd,
+		{ task: "Read-only inspection. Verify the result.", payload: { readOnly: true } },
+		{ action: "agents.enqueue" },
 	);
-	finding(
-		audit(cwd, { task: "Read-only inspection. Verify the result.", readOnly: true, payload: { readOnly: false } }, { action: "agents.enqueue" }),
-		"readonly_prose_missing_flag",
+	finding(unsupportedJobReadOnly, "job_unsupported_authority_flag");
+	finding(unsupportedJobReadOnly, "readonly_prose_missing_flag");
+	assert.equal(unsupportedJobReadOnly.suggestedPatch, undefined);
+
+	for (const key of ["readOnly", "writableRoots", "deniedReadRoots", "shell"] as const) {
+		const val = key === "readOnly" ? true : key === "shell" ? "deny" : ["nested"];
+		finding(
+			audit(cwd, { task: "Inspect `root.ts`. Verify the result.", payload: { [key]: val } }, { action: "agents.enqueue" }),
+			"job_unsupported_authority_flag",
+		);
+		finding(
+			audit(
+				cwd,
+				{ name: "nightly", kind: "cron", cronExpr: "0 2 * * *", [key]: val, payload: { prompt: "Inspect `root.ts`. Verify the result." } },
+				{ action: "agents.schedule" },
+			),
+			"job_unsupported_authority_flag",
+		);
+	}
+	const jobReadOnlyProseOnly = audit(
+		cwd,
+		{ task: "Read-only inspection. Verify the result." },
+		{ action: "agents.enqueue" },
 	);
+	finding(jobReadOnlyProseOnly, "readonly_prose_missing_flag");
+	assert.equal(jobReadOnlyProseOnly.suggestedPatch, undefined);
 
 	// actor_turn reads payload.message over args.message and ignores task/prompt.
 	const actorTurnOverride = audit(
@@ -221,22 +271,39 @@ test("job extraction matches Fabric payload-first precedence and job-kind brief 
 	finding(actorTurnOverride, "unchecked_better_marker");
 
 	// Blank string task does not fall through to prompt (matches Fabric factory-store.ts).
-	assert.equal(audit(cwd, { task: " ", prompt: "Read `present.ts`." }, { action: "agents.enqueue" }).briefField, undefined);
+	assert.equal(audit(cwd, { task: " ", prompt: "Read `root.ts`." }, { action: "agents.enqueue" }).briefField, undefined);
 
 	// agents.schedule dispatches payload only, ignoring stray top-level task/prompt/message.
 	const schedulePayloadOnly = audit(
 		cwd,
 		{
+			cwd: "nested",
 			name: "nightly",
 			kind: "cron",
 			cronExpr: "0 2 * * *",
 			task: "Read `present.ts` and run `npm test`.",
-			payload: { cwd: "nested", prompt: "Read `present.ts`." },
+			payload: { prompt: "Read `present.ts`." },
 		},
 		{ action: "agents.schedule" },
 	);
 	assert.equal(schedulePayloadOnly.briefField, "payload.prompt");
 	finding(schedulePayloadOnly, "missing_done_check");
+
+	// Schedule update by id without explicit jobKind flags ambiguity and still inspects payload.message.
+	const ambiguousUpdate = audit(
+		cwd,
+		{ id: "sched-1", payload: { message: "Inspect `missing.ts`." } },
+		{ action: "agents.schedule" },
+	);
+	finding(ambiguousUpdate, "schedule_update_ambiguous_job_kind");
+	finding(ambiguousUpdate, "missing_paths");
+	assert.equal(codes(ambiguousUpdate).includes("missing_done_check"), false);
+	const explicitUpdate = audit(
+		cwd,
+		{ id: "sched-1", jobKind: "actor_turn", payload: { actorId: "w1", message: "Inspect `root.ts`." } },
+		{ action: "agents.schedule" },
+	);
+	assert.deepEqual(codes(explicitUpdate), []);
 
 	for (const payload of [null, [], "not an object"]) {
 		assert.equal(audit(cwd, { payload }, { action: "agents.enqueue" }).briefField, undefined);
@@ -260,7 +327,10 @@ test("cwd must be a directory and a valid explicit cwd is resolved relative to t
 	finding(audit(cwd, { cwd: "file.ts", task: "Verify the result." }), "invalid_cwd");
 	mkdirSync(join(cwd, "nested"));
 	assert.equal(audit(cwd, { cwd: "nested", task: "Verify the result." }).effectiveCwd, resolve(cwd, "nested"));
-	finding(audit(cwd, { payload: { cwd: 17, task: "Verify the result." } }, { action: "agents.schedule" }), "invalid_cwd");
+	finding(audit(cwd, { cwd: 17, payload: { task: "Verify the result." } }, { action: "agents.schedule" }), "invalid_cwd");
+	const ignoredPayloadCwdType = audit(cwd, { payload: { cwd: 17, task: "Verify the result." } }, { action: "agents.schedule" });
+	assert.equal(ignoredPayloadCwdType.ok, true);
+	finding(ignoredPayloadCwdType, "job_unsupported_payload_cwd", "warn");
 }));
 
 test("worktree checks HEAD, untracked citations, command operands, and nested cwd", () => withDirectory((cwd) => {
@@ -285,6 +355,43 @@ test("worktree checks HEAD, untracked citations, command operands, and nested cw
 	assert.deepEqual(codes(audit(cwd, { task: "Inspect `src/untracked.ts`; verify the result.", worktree: true }, { checkGitHead: false })), []);
 	assert.deepEqual(codes(audit(cwd, { task: "Create `src/untracked.ts`; verify the result.", worktree: true })), []);
 	assert.deepEqual(codes(audit(cwd, { task: "Inspect `src/untracked.ts`; verify the result.", worktree: false })), []);
+	// Durable jobs in a git repo enable worktree and autoCommit by default unless explicitly disabled.
+	finding(
+		audit(cwd, { payload: { task: "Inspect `src/untracked.ts`; verify the result.", worktree: true } }, { action: "agents.enqueue" }),
+		"worktree_missing_head_paths",
+	);
+	finding(
+		audit(cwd, { payload: { task: "Inspect `src/untracked.ts`; verify the result." } }, { action: "agents.enqueue" }),
+		"worktree_missing_head_paths",
+	);
+	assert.deepEqual(
+		codes(audit(cwd, { payload: { task: "Inspect `src/untracked.ts`; verify the result.", worktree: false } }, { action: "agents.enqueue" })),
+		[],
+	);
+	finding(
+		audit(cwd, { payload: { task: "Inspect `src/tracked.ts`. Do not commit. Verify the result." } }, { action: "agents.enqueue" }),
+		"autocommit_prose_conflict",
+	);
+	assert.deepEqual(
+		codes(
+			audit(
+				cwd,
+				{ payload: { task: "Inspect `src/tracked.ts`. Do not commit. Verify the result.", autoCommit: false } },
+				{ action: "agents.enqueue" },
+			),
+		),
+		[],
+	);
+	assert.deepEqual(
+		codes(
+			audit(
+				cwd,
+				{ payload: { task: "Inspect `src/tracked.ts`. Do not commit. Verify the result.", worktree: false } },
+				{ action: "agents.enqueue" },
+			),
+		),
+		[],
+	);
 }));
 
 test("worktree checks are harmless outside git and ignore commands, globs, and URLs", () => withDirectory((cwd) => {

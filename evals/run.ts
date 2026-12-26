@@ -116,6 +116,10 @@ check("guard red-team: blocks JS aliasing, destructuring, reflection, codemode, 
 		`git worktree add ../tmp`,
 		`rm -rf /tmp/foo`,
 		`sed -i 's/a/b/' foo.ts`,
+		`sed 'w /tmp/out' foo.ts`,
+		`sed 's/a/b/e' foo.ts`,
+		`awk '{ print $1 > "/tmp/out" }' foo.ts`,
+		`awk 'BEGIN { system("id") }'`,
 		`find . -exec rm {} +`,
 		`gh pr create --title x`,
 		`gh api -X POST repos/a/b/issues`,
@@ -378,6 +382,15 @@ check("delegation contract audit & action-policy hook: paired good/bad fixtures 
 		});
 		assert.equal(commitConflict.ok, false);
 		assert.ok(commitConflict.findings.some((f) => f.code === "autocommit_prose_conflict"));
+
+		// Durable daemon jobs do not propagate readOnly/writableRoots/shell.
+		const jobUnsupportedRo = auditDelegationRequest({
+			action: "agents.enqueue",
+			args: { payload: { task: "Read-only audit of `src/app.ts`. Verify findings.", readOnly: true } },
+			cwd: dir,
+		});
+		assert.equal(jobUnsupportedRo.ok, false);
+		assert.ok(jobUnsupportedRo.findings.some((f) => f.code === "job_unsupported_authority_flag"));
 
 		// Dirty-parent vs HEAD worktree: true trap (paired bad/good).
 		execFileSync("git", ["init", "-q"], { cwd: gitDir });

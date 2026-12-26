@@ -67,6 +67,7 @@ const config = {
 	include: [join(repoRoot, "*.ts"), join(repoRoot, "evals", "*.ts")],
 };
 
+let exitCode = 1;
 try {
 	writeFileSync(tmpConfig, `${JSON.stringify(config, null, 2)}\n`);
 	const result = spawnSync(tscBin, ["-p", tmpConfig, ...process.argv.slice(2)], {
@@ -75,9 +76,10 @@ try {
 	});
 	if (result.error) {
 		console.error(result.error.message);
-		process.exit(1);
+	} else {
+		exitCode = result.status ?? 1;
 	}
-	process.exit(result.status ?? 1);
 } finally {
 	rmSync(tmpDir, { recursive: true, force: true });
 }
+process.exitCode = exitCode;

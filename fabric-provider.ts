@@ -6,6 +6,7 @@ import {
 	auditDelegationRequest,
 	DELEGATION_ACTIONS,
 	isDelegationAction,
+	resolveJobBriefTarget,
 	resolveJobKind,
 	type DelegationAction,
 	type DelegationActionClass,
@@ -1025,27 +1026,19 @@ function withRewrittenJobBrief(
 	rawArgs: Record<string, unknown>,
 	improved: string,
 ): Record<string, unknown> {
-	const keys = resolveJobKind(action, rawArgs) === "actor_turn" ? (["message"] as const) : (["task", "prompt"] as const);
 	const payload = isPlainObject(rawArgs.payload) ? rawArgs.payload : undefined;
-	if (action === "agents.schedule") {
-		const payloadCopy: Record<string, unknown> = payload ? { ...payload } : {};
-		const targetKey = keys.find((key) => typeof payloadCopy[key] === "string") ?? keys[0];
-		payloadCopy[targetKey] = improved;
-		cloned.payload = payloadCopy;
+	const target = resolveJobBriefTarget(action, rawArgs, payload);
+	if (target) {
+		if (target.inPayload) cloned.payload = { ...(payload ?? {}), [target.field]: improved };
+		else cloned[target.field] = improved;
 		return cloned;
 	}
-	for (const key of keys) {
-		if (payload && typeof payload[key] === "string") {
-			cloned.payload = { ...payload, [key]: improved };
-			return cloned;
-		}
-		if (typeof cloned[key] === "string") {
-			cloned[key] = improved;
-			return cloned;
-		}
+	const fallbackKey = resolveJobKind(action, rawArgs) === "actor_turn" ? "message" : "task";
+	if (action === "agents.schedule" || payload) {
+		cloned.payload = { ...(payload ?? {}), [fallbackKey]: improved };
+	} else {
+		cloned[fallbackKey] = improved;
 	}
-	if (payload) cloned.payload = { ...payload, [keys[0]]: improved };
-	else cloned[keys[0]] = improved;
 	return cloned;
 }
 
@@ -1080,26 +1073,27 @@ function withRewrittenBrief(
 	return cloned;
 }
 
+function resolvePolicyRuleCwd(baseCwd: string, action: DelegationAction, args: Record<string, unknown>): string {
+	const explicitCwd =
+		action === "agents.steer" || action === "agents.ask" || action === "agents.tell"
+			? undefined
+			: args.cwd;
+	if (typeof explicitCwd === "string" && explicitCwd.trim().length > 0) {
+		const candidate = resolve(baseCwd, explicitCwd);
+		try {
+			if (statSync(candidate).isDirectory()) return candidate;
+		} catch {}
+	}
+	return baseCwd;
+}
+
 function readAuditRepoRules(
 	deps: BetterProviderDeps,
 	baseCwd: string,
 	action: DelegationAction,
 	args: Record<string, unknown>,
 ): string {
-	const payload = (action === "agents.enqueue" || action === "agents.schedule") && isPlainObject(args.payload)
-		? args.payload
-		: undefined;
-	const explicitCwd =
-		action === "agents.steer" || action === "agents.ask" || action === "agents.tell"
-			? undefined
-			: args.cwd ?? payload?.cwd;
-	if (typeof explicitCwd === "string" && explicitCwd.trim().length > 0) {
-		const candidate = resolve(baseCwd, explicitCwd);
-		try {
-			if (statSync(candidate).isDirectory()) return readRepoRules(deps, candidate);
-		} catch {}
-	}
-	return readRepoRules(deps, baseCwd);
+	return readRepoRules(deps, resolvePolicyRuleCwd(baseCwd, action, args));
 }
 
 const BRIEF_ERROR_CODES = new Set(["unchecked_better_marker", "missing_paths", "missing_done_check"]);
@@ -1171,12 +1165,12 @@ export function createBetterActionPolicyHook(options: BetterActionPolicyOptions)
 		if (!defaultCwd) return undefined;
 
 		const runAudit = options.audit ?? auditDelegationRequest;
+		const ruleCwd = resolvePolicyRuleCwd(defaultCwd, call.ref, call.args);
 		const audit = runAudit({
 			action: call.ref,
 			args: call.args,
 			cwd: defaultCwd,
-			...(typeof options.readRepoRuleText === "function" ? { repoRuleText: options.readRepoRuleText(defaultCwd) } : {}),
-			checkGitHead: call.args.worktree === true,
+			...(typeof options.readRepoRuleText === "function" ? { repoRuleText: options.readRepoRuleText(ruleCwd) } : {}),
 		});
 		const errors = audit.findings.filter((finding) => finding.severity === "error");
 		if (errors.length === 0) return undefined;

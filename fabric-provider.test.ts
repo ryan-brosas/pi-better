@@ -287,6 +287,14 @@ test("better.check_brief with optional request returns contractAudit and suggest
 
 		// Nested payload args for agents.enqueue are cloned rather than mutated, and payload beats top-level.
 		nextImproved = "Only edit `src/a.ts` and run `npm test`.";
+		const spawnRes = (await provider.invoke(
+			"check_brief",
+			{ brief: "edit a.ts", request: { action: "agents.spawn", args: { task: "old" } } },
+			context({ cwd: dir }),
+		)) as Record<string, any>;
+		assert.equal(spawnRes.contractAudit.ok, true);
+		assert.deepEqual(spawnRes.suggestedPatch, { writableRoots: ["src"] });
+
 		const frozenPayload = Object.freeze({ prompt: "old" });
 		const frozenJob = Object.freeze({ payload: frozenPayload });
 		const jobRes = (await provider.invoke(
@@ -297,7 +305,7 @@ test("better.check_brief with optional request returns contractAudit and suggest
 		assert.equal(frozenPayload.prompt, "old");
 		assert.equal(jobRes.contractAudit.ok, true);
 		assert.equal(jobRes.contractAudit.briefField, "payload.prompt");
-		assert.deepEqual(jobRes.suggestedPatch, { writableRoots: ["src"] });
+		assert.equal(jobRes.suggestedPatch, undefined);
 
 		const conflictingPayload = Object.freeze({ task: "unchecked payload brief" });
 		const conflictingJob = Object.freeze({ task: "Top brief with `npm test`.", payload: conflictingPayload });
@@ -309,6 +317,18 @@ test("better.check_brief with optional request returns contractAudit and suggest
 		assert.equal(conflictingPayload.task, "unchecked payload brief");
 		assert.equal(conflictRes.contractAudit.ok, true);
 		assert.equal(conflictRes.contractAudit.briefField, "payload.task");
+
+		// Non-string payload.task shadows top-level task so rewriter updates payload.prompt, matching Fabric.
+		const nullTaskPayload = Object.freeze({ task: null, prompt: "Continue." });
+		const nullTaskJob = Object.freeze({ task: "ignored", payload: nullTaskPayload });
+		const nullTaskRes = (await provider.invoke(
+			"check_brief",
+			{ brief: "Continue.", failOnWarnings: true, request: { action: "agents.enqueue", args: nullTaskJob } },
+			context({ cwd: dir }),
+		)) as Record<string, any>;
+		assert.equal(nullTaskPayload.prompt, "Continue.");
+		assert.equal(nullTaskRes.contractAudit.ok, true);
+		assert.equal(nullTaskRes.contractAudit.briefField, "payload.prompt");
 
 		// Invalid request fails fast before invoking the helper.
 		const before = helperCalls;
@@ -909,7 +929,9 @@ test("better action policy hook gates actor briefs across all 10 actions only wh
 		assert.equal(hook(policyInput("agents.spawn", { task: onlyBrief, cwd: "sub" })), undefined);
 		assert.match(deny("agents.spawn", { task: onlyBrief }), /only\.ts/);
 		assert.match(deny("agents.spawn", { task: onlyBrief, cwd: "missing-dir" }, /better\.audit_request/), /invalid_cwd/);
-		assert.equal(hook(policyInput("agents.enqueue", { payload: { task: onlyBrief, cwd: "sub" } })), undefined);
+		assert.equal(hook(policyInput("agents.enqueue", { cwd: "sub", payload: { task: onlyBrief } })), undefined);
+		assert.match(deny("agents.enqueue", { payload: { task: onlyBrief, cwd: "sub" } }), /only.ts/);
+		assert.equal(hook(policyInput("agents.enqueue", { payload: { task: "Read `src/a.ts` and run `npm test`.", cwd: "sub" } })), undefined);
 
 		// Structural contradictions (readOnly, oracle-tamper, autoCommit) are denied; warn-only findings pass.
 		assert.match(
@@ -956,6 +978,34 @@ test("better action policy hook gates actor briefs across all 10 actions only wh
 		};
 		assert.equal(wtDecision?.decision, "deny");
 		assert.match(wtDecision?.reason ?? "", /worktree_missing_head_paths/);
+
+		// Payload-only and implicit git-repo job worktrees are denied at dispatch time too.
+		for (const [ref, args] of [
+			["agents.enqueue", { payload: { task: "Inspect `untracked.ts` and verify.", worktree: true } }],
+			["agents.enqueue", { payload: { task: "Inspect `untracked.ts` and verify." } }],
+			[
+				"agents.schedule",
+				{
+					name: "nightly",
+					kind: "cron",
+					cronExpr: "0 2 * * *",
+					payload: { prompt: "Inspect `untracked.ts` and verify.", worktree: true },
+				},
+			],
+		] as const) {
+			const jobWtDecision = gitHook(policyInput(ref, args)) as { decision?: string; reason?: string } | undefined;
+			assert.equal(jobWtDecision?.decision, "deny", `expected deny for ${ref}`);
+			assert.match(jobWtDecision?.reason ?? "", /worktree_missing_head_paths/);
+		}
+		assert.equal(
+			gitHook(policyInput("agents.enqueue", { payload: { task: "Inspect `untracked.ts` and verify.", worktree: false } })),
+			undefined,
+		);
+		const jobRoDecision = gitHook(
+			policyInput("agents.enqueue", { payload: { task: "Read-only audit of `tracked.ts`. Verify.", readOnly: true } }),
+		) as { decision?: string; reason?: string } | undefined;
+		assert.equal(jobRoDecision?.decision, "deny");
+		assert.match(jobRoDecision?.reason ?? "", /job_unsupported_authority_flag/);
 
 		for (const ref of ["better.verify", "better.audit_request", "pi.read", "agents.wait", "tools.call", "extensions.fovea_focus"]) {
 			assert.equal(hook(policyInput(ref, { task: "/better fix", instructions: "/better", message: "/better" })), undefined);

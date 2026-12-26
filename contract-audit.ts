@@ -217,6 +217,7 @@ type AddFinding = (code: string, severity: DelegationFindingSeverity, field: str
 interface ResolvedAuditTarget {
 	actionClass: DelegationActionClass;
 	effectiveArgs: Record<string, unknown>;
+	effectiveWorktree: boolean;
 	brief: string | undefined;
 	briefField: string | undefined;
 	verify: unknown;
@@ -224,6 +225,22 @@ interface ResolvedAuditTarget {
 	effectiveCwd: string;
 	invalidCwd: boolean;
 	verification: RewriteVerification | undefined;
+}
+
+export interface JobBriefTarget {
+	field: "task" | "prompt" | "message";
+	inPayload: boolean;
+	value: string;
+}
+
+function isInsideGitRepo(dir: string): boolean {
+	let cur = resolve(dir);
+	while (true) {
+		if (existsSync(resolve(cur, ".git"))) return true;
+		const parent = dirname(cur);
+		if (parent === cur) return false;
+		cur = parent;
+	}
 }
 
 function mergeJobArgs(
@@ -240,25 +257,39 @@ function mergeJobArgs(
 	return merged;
 }
 
-function resolveJobBriefField(
+export function resolveJobBriefTarget(
 	action: string,
-	jobKind: string | undefined,
 	args: Record<string, unknown>,
 	payload: Record<string, unknown> | undefined,
-): { brief?: string; briefField?: string } {
+): JobBriefTarget | undefined {
+	const jobKind = resolveJobKind(action, args);
 	const keys = jobKind === "actor_turn" ? (["message"] as const) : (["task", "prompt"] as const);
 	for (const key of keys) {
 		if (payload && payload[key] !== undefined) {
-			if (typeof payload[key] === "string") {
-				return payload[key].trim().length > 0 ? { brief: payload[key], briefField: `payload.${key}` } : {};
-			}
+			if (typeof payload[key] === "string") return { field: key, inPayload: true, value: payload[key] };
 			continue;
 		}
 		if (action === "agents.enqueue" && args[key] !== undefined) {
-			if (typeof args[key] === "string") {
-				return args[key].trim().length > 0 ? { brief: args[key], briefField: key } : {};
-			}
+			if (typeof args[key] === "string") return { field: key, inPayload: false, value: args[key] };
 		}
+	}
+	return undefined;
+}
+
+function resolveJobBriefField(
+	action: string,
+	args: Record<string, unknown>,
+	payload: Record<string, unknown> | undefined,
+	ambiguousScheduleUpdate: boolean,
+): { brief?: string; briefField?: string } {
+	const target = resolveJobBriefTarget(action, args, payload);
+	if (target) {
+		return target.value.trim().length > 0
+			? { brief: target.value, briefField: target.inPayload ? `payload.${target.field}` : target.field }
+			: {};
+	}
+	if (ambiguousScheduleUpdate && typeof payload?.message === "string" && payload.message.trim().length > 0) {
+		return { brief: payload.message, briefField: "payload.message" };
 	}
 	return {};
 }
@@ -308,19 +339,71 @@ export function resolveJobKind(action: string, args: Record<string, unknown>): s
 	return undefined;
 }
 
+function resolveJobAuditMeta(
+	action: string,
+	args: Record<string, unknown>,
+	add: AddFinding,
+): {
+	effectiveArgs: Record<string, unknown>;
+	brief?: string;
+	briefField?: string;
+	jobKind?: string;
+	ambiguousScheduleUpdate: boolean;
+} {
+	const payload = isPlainObject(args.payload) ? args.payload : undefined;
+	const ambiguousScheduleUpdate =
+		action === "agents.schedule" && firstString(args.id) !== undefined && firstString(args.jobKind) === undefined;
+	if (ambiguousScheduleUpdate) {
+		add(
+			"schedule_update_ambiguous_job_kind",
+			"error",
+			"jobKind",
+			"Updating a schedule by id without explicit jobKind inherits the stored schedule's jobKind, which cannot be statically audited.",
+			'Pass explicit jobKind ("prompt", "agent", or "actor_turn") on schedule updates.',
+		);
+	}
+	if (payload && payload.cwd !== undefined) {
+		add(
+			"job_unsupported_payload_cwd",
+			"warn",
+			"payload.cwd",
+			"Fabric resolves job cwd from top-level args.cwd and ignores payload.cwd.",
+			"Move cwd to top-level args.cwd.",
+		);
+	}
+	const jobKind = resolveJobKind(action, args);
+	const effectiveArgs = mergeJobArgs(action, args, payload);
+	const { brief, briefField } = resolveJobBriefField(action, args, payload, ambiguousScheduleUpdate);
+	return { effectiveArgs, brief, briefField, jobKind, ambiguousScheduleUpdate };
+}
+
+function isJobEffectiveWorktree(
+	effectiveArgs: Record<string, unknown>,
+	jobKind: string | undefined,
+	ambiguousScheduleUpdate: boolean,
+	effectiveCwd: string,
+	invalidCwd: boolean,
+): boolean {
+	if (jobKind === "actor_turn" || ambiguousScheduleUpdate) return false;
+	return effectiveArgs.worktree === true || (effectiveArgs.worktree !== false && !invalidCwd && isInsideGitRepo(effectiveCwd));
+}
+
 function resolveAuditTarget(input: DelegationAuditInput, add: AddFinding): ResolvedAuditTarget {
 	const args = input.args;
 	const spec = ACTION_SPECS[input.action as DelegationAction];
 	const actionClass = spec.actionClass;
-	const payload = actionClass === "job" && isPlainObject(args.payload) ? args.payload : undefined;
-	const jobKind = actionClass === "job" ? resolveJobKind(input.action, args) : undefined;
-	const effectiveArgs = actionClass === "job" ? mergeJobArgs(input.action, args, payload) : args;
-	const { brief, briefField } =
-		actionClass === "job" ? resolveJobBriefField(input.action, jobKind, args, payload) : resolveBriefField(spec, args);
-	const explicitCwd = actionClass === "message" ? undefined : actionClass === "job" ? args.cwd ?? payload?.cwd : args.cwd;
+	const jobMeta = actionClass === "job" ? resolveJobAuditMeta(input.action, args, add) : undefined;
+	const effectiveArgs = jobMeta ? jobMeta.effectiveArgs : args;
+	const { brief, briefField } = jobMeta ?? resolveBriefField(spec, args);
+	const explicitCwd = actionClass === "message" ? undefined : args.cwd;
 	const verify = actionClass === "one_shot" || actionClass === "job" ? effectiveArgs.verify : undefined;
-	const requiresDoneCheck = actionClass === "one_shot" || (actionClass === "job" && jobKind !== "actor_turn");
+	const requiresDoneCheck =
+		actionClass === "one_shot" ||
+		(Boolean(jobMeta) && jobMeta!.jobKind !== "actor_turn" && !(jobMeta!.ambiguousScheduleUpdate && briefField === "payload.message"));
 	const { effectiveCwd, invalidCwd } = resolveEffectiveCwd(input.cwd, explicitCwd, add);
+	const effectiveWorktree = jobMeta
+		? isJobEffectiveWorktree(effectiveArgs, jobMeta.jobKind, jobMeta.ambiguousScheduleUpdate, effectiveCwd, invalidCwd)
+		: effectiveArgs.worktree === true;
 
 	let verification: RewriteVerification | undefined;
 	if (brief !== undefined) {
@@ -334,7 +417,7 @@ function resolveAuditTarget(input: DelegationAuditInput, add: AddFinding): Resol
 			}
 		}
 	}
-	return { actionClass, effectiveArgs, brief, briefField, verify, requiresDoneCheck, effectiveCwd, invalidCwd, verification };
+	return { actionClass, effectiveArgs, effectiveWorktree, brief, briefField, verify, requiresDoneCheck, effectiveCwd, invalidCwd, verification };
 }
 
 function auditVerificationContract(
@@ -380,7 +463,7 @@ function auditWorktreeContract(
 	if (target.actionClass === "handoff" && args.worktree === true) {
 		add("handoff_unsupported_worktree", "error", "worktree", "agents.handoff stays in the shared workspace; worktree is unavailable.");
 	}
-	if (args.worktree !== true || checkGitHead === false || target.invalidCwd) return;
+	if (!target.effectiveWorktree || checkGitHead === false || target.invalidCwd) return;
 	const missing = missingHeadPaths(target.effectiveCwd, [
 		...paths.filter((path) => !path.creation).map((path) => path.path),
 		...(verifyCommand ? commandFiles(verifyCommand, target.effectiveCwd) : []),
@@ -442,6 +525,27 @@ function auditReadAndShellAccess(
 	}
 }
 
+const JOB_UNSUPPORTED_AUTHORITY_KEYS = ["readOnly", "writableRoots", "deniedReadRoots", "shell"] as const;
+
+function auditJobUnsupportedAuthorityFlags(
+	effectiveArgs: Record<string, unknown>,
+	rawArgs: Record<string, unknown>,
+	add: AddFinding,
+): void {
+	const unsupported = JOB_UNSUPPORTED_AUTHORITY_KEYS.filter(
+		(key) => effectiveArgs[key] !== undefined || rawArgs[key] !== undefined,
+	);
+	if (unsupported.length > 0) {
+		add(
+			"job_unsupported_authority_flag",
+			"error",
+			unsupported[0],
+			`Fabric daemon jobs do not propagate ${unsupported.join(", ")}.`,
+			"Use agents.spawn or agents.run for structural readOnly, writableRoots, deniedReadRoots, or shell enforcement.",
+		);
+	}
+}
+
 function auditAuthorityContract(
 	target: ResolvedAuditTarget,
 	args: Record<string, unknown>,
@@ -454,10 +558,22 @@ function auditAuthorityContract(
 	suggestedPatch: Record<string, unknown>,
 ): void {
 	const readOnlyProse = explicitlyReadOnly(brief);
-	const scopedClass = target.actionClass === "one_shot" || target.actionClass === "job";
+	if (target.actionClass === "job") {
+		if (readOnlyProse) {
+			add(
+				"readonly_prose_missing_flag",
+				"error",
+				"readOnly",
+				"Brief mandates read-only work, but Fabric daemon jobs do not enforce readOnly or writableRoots restrictions.",
+				"Use agents.spawn or agents.run with readOnly: true for structurally read-only work.",
+			);
+		}
+		return;
+	}
+	const isOneShot = target.actionClass === "one_shot";
 	const hasReadOnlyRestriction =
 		args.readOnly === true || (Array.isArray(args.writableRoots) && args.writableRoots.length === 0);
-	if (scopedClass && readOnlyProse && !hasReadOnlyRestriction) {
+	if (isOneShot && readOnlyProse && !hasReadOnlyRestriction) {
 		add("readonly_prose_missing_flag", "error", "readOnly", "Brief mandates read-only work, but no structural readOnly or empty writableRoots restriction is set.");
 		suggestedPatch.readOnly = true;
 	}
@@ -467,7 +583,7 @@ function auditAuthorityContract(
 	if (args.readOnly === true && !readOnlyProse && hasFileEdit) {
 		add("readonly_flag_edit_conflict", "error", "readOnly", "readOnly: true conflicts with a request to implement or edit files.");
 	}
-	if (scopedClass && args.readOnly !== true && args.writableRoots === undefined) {
+	if (isOneShot && args.readOnly !== true && args.writableRoots === undefined) {
 		const roots = collectScopedEditRoots(positiveText, target.effectiveCwd, target.invalidCwd);
 		if (roots.length) {
 			add("scoped_edit_missing_writable_roots", "warn", "writableRoots", "Brief scopes edits to named paths without a structural writableRoots restriction.");
@@ -503,8 +619,20 @@ function auditOracleAndOutputContract(
 			);
 		}
 	}
-	if (/\b(?:do not commit|don['’]t commit|never commit|leave uncommitted|no git commit|no commits)\b/i.test(brief) && (args.autoCommit === true || Boolean(args.autoMerge))) {
-		add("autocommit_prose_conflict", "error", "autoCommit", "Brief forbids committing, but autoCommit or autoMerge enables it.");
+	const implicitJobAutoCommit = target.actionClass === "job" && target.effectiveWorktree && args.autoCommit !== false;
+	if (
+		/\b(?:do not commit|don['’]t commit|never commit|leave uncommitted|no git commit|no commits)\b/i.test(brief) &&
+		(args.autoCommit === true || Boolean(args.autoMerge) || implicitJobAutoCommit)
+	) {
+		add(
+			"autocommit_prose_conflict",
+			"error",
+			"autoCommit",
+			implicitJobAutoCommit
+				? "Brief forbids committing, but Fabric worktree daemon jobs auto-commit unless autoCommit: false is set."
+				: "Brief forbids committing, but autoCommit or autoMerge enables it.",
+			implicitJobAutoCommit ? "Pass autoCommit: false or worktree: false." : undefined,
+		);
 	}
 	if (/\b(?:do not merge|don['’]t merge|never merge|keep branch|review[- ]only)\b/i.test(brief) && Boolean(args.autoMerge)) {
 		add("automerge_prose_conflict", "error", "autoMerge", "Brief forbids merging, but autoMerge is enabled.");
@@ -527,6 +655,9 @@ export function auditDelegationRequest(input: DelegationAuditInput): DelegationA
 	// Messages deliberately have no cold-start, structural, or coding-pipeline ceremony.
 	if (target.actionClass !== "message") {
 		const verifyCommand = auditVerificationContract(target, input.defaultVerifyCommand, add, suggestedPatch);
+		if (target.actionClass === "job") {
+			auditJobUnsupportedAuthorityFlags(target.effectiveArgs, isPlainObject(input.args) ? input.args : {}, add);
+		}
 		const paths = target.brief === undefined ? [] : citedPaths(target.brief, target.invalidCwd ? undefined : target.effectiveCwd);
 		auditWorktreeContract(target, target.effectiveArgs, input.checkGitHead, paths, verifyCommand, add);
 		if (target.brief !== undefined) {

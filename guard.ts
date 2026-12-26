@@ -1129,6 +1129,15 @@ const SHELL_WRITE_COMMANDS = new Set([
 	"runuser",
 	"script",
 	"setsid",
+	"ed",
+	"ex",
+	"vi",
+	"vim",
+	"nvim",
+	"nano",
+	"split",
+	"csplit",
+	"sponge",
 ]);
 
 function shellWriteRedirect(command: string): string | undefined {
@@ -1163,10 +1172,375 @@ function shellWriteRedirect(command: string): string | undefined {
 	return undefined;
 }
 
+const SED_SIMPLE_ADDR = "(?:[0-9]+|\\$|\\/(?:\\\\.|[^/\\\\])+\\/)";
+const SED_ADDR_RANGE = `(?:${SED_SIMPLE_ADDR}(?:\\s*,\\s*(?:${SED_SIMPLE_ADDR}|\\+[0-9]+)|~[0-9]+)?\\s*!?)?`;
+const SED_ADDR_ONLY_RE = new RegExp(`^\\s*${SED_ADDR_RANGE}\\s*$`);
+const SED_READONLY_CMD_RE = new RegExp(`^\\s*${SED_ADDR_RANGE}\\s*(?:[pPdDl=nN]|[qQ](?:\\s*[0-9]+)?)\\s*$`);
+const SED_SUBST_PREFIX_RE = new RegExp(`^${SED_ADDR_RANGE}\\s*([sy])([\\s\\S]+)$`);
+
+function isReadOnlySedSubcommand(cmd: string): boolean {
+	const trimmed = cmd.trim();
+	if (!trimmed || trimmed.startsWith("#")) return true;
+	if (SED_READONLY_CMD_RE.test(trimmed)) return true;
+	const match = trimmed.match(SED_SUBST_PREFIX_RE);
+	if (!match) return false;
+	const op = match[1];
+	const rest = match[2];
+	const delim = rest[0];
+	if (!delim || /[A-Za-z0-9\s\\]/.test(delim)) return false;
+	let parts = 0;
+	let inBracket = false;
+	let i = 1;
+	while (i < rest.length && parts < 2) {
+		const ch = rest[i];
+		if (ch === "\\") {
+			if (i + 1 >= rest.length) return false;
+			i += 2;
+			continue;
+		}
+		if (parts === 0 && op === "s") {
+			if (!inBracket && ch === "[") {
+				inBracket = true;
+				i++;
+				continue;
+			}
+			if (inBracket) {
+				if (ch === "]") inBracket = false;
+				i++;
+				continue;
+			}
+		}
+		if (ch === delim) parts++;
+		i++;
+	}
+	if (parts !== 2 || inBracket) return false;
+	const tail = rest.slice(i).trim();
+	return op === "y" ? tail === "" : /^[gpiI0-9]*$/.test(tail);
+}
+
+function isReadOnlySedScript(script: string): boolean {
+	if (!script.trim() || /[\r\n]/.test(script)) return false;
+	const parts: string[] = [];
+	let cur = "";
+	let inDelim: string | null = null;
+	let delimRemaining = 0;
+	let inRegexPart = false;
+	let inBracket = false;
+	for (let i = 0; i < script.length; i++) {
+		const ch = script[i];
+		if (inDelim) {
+			cur += ch;
+			if (ch === "\\" && i + 1 < script.length) {
+				cur += script[i + 1];
+				i++;
+				continue;
+			}
+			if (inRegexPart) {
+				if (!inBracket && ch === "[") {
+					inBracket = true;
+					continue;
+				}
+				if (inBracket) {
+					if (ch === "]") inBracket = false;
+					continue;
+				}
+			}
+			if (ch === inDelim) {
+				delimRemaining--;
+				inRegexPart = false;
+				if (delimRemaining <= 0) inDelim = null;
+			}
+			continue;
+		}
+		if (ch === ";") {
+			parts.push(cur);
+			cur = "";
+			continue;
+		}
+		if (ch === "/" && (cur.trim() === "" || /[,\s!]$/.test(cur))) {
+			inDelim = "/";
+			delimRemaining = 1;
+			inRegexPart = true;
+			cur += ch;
+			continue;
+		}
+		if ((ch === "s" || ch === "y") && i + 1 < script.length && SED_ADDR_ONLY_RE.test(cur)) {
+			const delim = script[i + 1];
+			if (delim && !/[A-Za-z0-9\s\\]/.test(delim)) {
+				inDelim = delim;
+				delimRemaining = 2;
+				inRegexPart = ch === "s";
+				cur += ch + delim;
+				i++;
+				continue;
+			}
+		}
+		cur += ch;
+	}
+	if (inDelim || inBracket) return false;
+	parts.push(cur);
+	return parts.every(isReadOnlySedSubcommand);
+}
+
+function checkSedInvocation(bin: string, args: readonly string[]): string | undefined {
+	if (isVersionOrHelpOnly(args)) return undefined;
+	if (args.some((arg) => arg === "-i" || arg.startsWith("-i") || arg.startsWith("--in-place"))) return `${bin} -i`;
+	const scripts: string[] = [];
+	let sawDoubleDash = false;
+	let i = 0;
+	while (i < args.length && args[i].startsWith("-")) {
+		const arg = args[i];
+		if (arg === "--") {
+			sawDoubleDash = true;
+			i++;
+			break;
+		}
+		if (arg === "-") break;
+		if (arg === "-f" || arg === "--file" || arg.startsWith("--file=") || /^-[nEru]*f/.test(arg)) return `${bin} -f`;
+		if (["-n", "--quiet", "--silent", "-E", "-r", "--regexp-extended", "-u", "--unbuffered"].includes(arg) || /^-[nEru]+$/.test(arg)) {
+			i++;
+			continue;
+		}
+		if (arg === "-e" || arg === "--expression") {
+			if (i + 1 >= args.length) return bin;
+			scripts.push(args[i + 1]);
+			i += 2;
+			continue;
+		}
+		if (arg.startsWith("--expression=")) {
+			scripts.push(arg.slice("--expression=".length));
+			i++;
+			continue;
+		}
+		const shortExpr = arg.match(/^-[nEru]*e(.+)$/);
+		if (shortExpr) {
+			scripts.push(shortExpr[1]);
+			i++;
+			continue;
+		}
+		return bin;
+	}
+	if (scripts.length === 0) {
+		if (i >= args.length) return bin;
+		scripts.push(args[i]);
+		i++;
+	}
+	if (!sawDoubleDash) {
+		for (let j = i; j < args.length; j++) {
+			if (args[j] === "--") break;
+			if (args[j].length > 1 && args[j].startsWith("-")) return bin;
+		}
+	}
+	return scripts.every(isReadOnlySedScript) ? undefined : bin;
+}
+
+const AWK_COND_KEYWORDS = new Set(["if", "while", "for"]);
+const AWK_REGEX_FOLLOW_KEYWORDS = new Set(["return", "if", "while", "for", "in", "else", "do", "delete", "exit", "next", "nextfile", "case"]);
+
+function isReadOnlyAwkProgram(prog: string): boolean {
+	if (!prog.trim()) return false;
+	let inPrint = false;
+	let parenDepth = 0;
+	let pendingCondKeyword = false;
+	const condParenStack: boolean[] = [];
+	let expectRegex = true;
+	let i = 0;
+	while (i < prog.length) {
+		const ch = prog[i];
+		if (ch === "\\" && (prog[i + 1] === "\n" || (prog[i + 1] === "\r" && prog[i + 2] === "\n"))) {
+			i += prog[i + 1] === "\r" ? 3 : 2;
+			continue;
+		}
+		if (/\s/.test(ch)) {
+			if (ch === "\n") expectRegex = true;
+			i++;
+			continue;
+		}
+		if (ch === "#") {
+			while (i < prog.length && prog[i] !== "\n") i++;
+			continue;
+		}
+		if (ch === '"') {
+			pendingCondKeyword = false;
+			i++;
+			let closed = false;
+			while (i < prog.length) {
+				if (prog[i] === "\\") {
+					i += 2;
+					continue;
+				}
+				if (prog[i] === '"') {
+					closed = true;
+					i++;
+					break;
+				}
+				i++;
+			}
+			if (!closed) return false;
+			expectRegex = false;
+			continue;
+		}
+		if (ch === "/" && expectRegex) {
+			pendingCondKeyword = false;
+			i++;
+			let closed = false;
+			let inClass = false;
+			while (i < prog.length) {
+				const rc = prog[i];
+				if (rc === "\\") {
+					i += 2;
+					continue;
+				}
+				if (rc === "[") inClass = true;
+				else if (rc === "]" && inClass) inClass = false;
+				else if (rc === "/" && !inClass) {
+					closed = true;
+					i++;
+					break;
+				}
+				i++;
+			}
+			if (!closed) return false;
+			expectRegex = false;
+			continue;
+		}
+		if (ch === "@") return false;
+		if (ch === "|") {
+			pendingCondKeyword = false;
+			if (prog[i + 1] === "|") {
+				i += 2;
+				expectRegex = true;
+				continue;
+			}
+			return false;
+		}
+		if (ch === ">") {
+			pendingCondKeyword = false;
+			if (prog[i + 1] === ">") return false;
+			if (inPrint && parenDepth === 0) return false;
+			i += prog[i + 1] === "=" ? 2 : 1;
+			expectRegex = true;
+			continue;
+		}
+		if (ch === ";" || ch === "{" || ch === "}") {
+			pendingCondKeyword = false;
+			inPrint = false;
+			expectRegex = true;
+			i++;
+			continue;
+		}
+		if (ch === "(") {
+			parenDepth++;
+			condParenStack.push(pendingCondKeyword);
+			pendingCondKeyword = false;
+			expectRegex = true;
+			i++;
+			continue;
+		}
+		if (ch === ")") {
+			pendingCondKeyword = false;
+			parenDepth--;
+			if (parenDepth < 0) return false;
+			expectRegex = condParenStack.pop() ?? false;
+			i++;
+			continue;
+		}
+		if (/[A-Za-z_]/.test(ch)) {
+			let j = i + 1;
+			while (j < prog.length && /[A-Za-z0-9_]/.test(prog[j])) j++;
+			const word = prog.slice(i, j);
+			if (word === "system" || word === "getline" || word === "close" || word === "fflush") return false;
+			pendingCondKeyword = AWK_COND_KEYWORDS.has(word);
+			if (word === "print" || word === "printf") {
+				inPrint = true;
+				expectRegex = true;
+			} else {
+				expectRegex = AWK_REGEX_FOLLOW_KEYWORDS.has(word);
+			}
+			i = j;
+			continue;
+		}
+		pendingCondKeyword = false;
+		if (/[0-9]/.test(ch)) {
+			while (i < prog.length && /[0-9.]/.test(prog[i])) i++;
+			expectRegex = false;
+			continue;
+		}
+		if (ch === "$" || ch === "]" || (ch === "+" && prog[i + 1] === "+") || (ch === "-" && prog[i + 1] === "-")) {
+			expectRegex = false;
+			i += ch === "+" || ch === "-" ? 2 : 1;
+			continue;
+		}
+		if (
+			(ch === "&" && prog[i + 1] === "&") ||
+			(ch === "!" && prog[i + 1] === "~") ||
+			(ch === "=" && prog[i + 1] === "=") ||
+			(ch === "!" && prog[i + 1] === "=") ||
+			(ch === "<" && prog[i + 1] === "=")
+		) {
+			i += 2;
+		} else {
+			i++;
+		}
+		expectRegex = true;
+	}
+	return parenDepth === 0;
+}
+
+function checkAwkInvocation(bin: string, args: readonly string[]): string | undefined {
+	if (isVersionOrHelpOnly(args)) return undefined;
+	const programs: string[] = [];
+	let sawDoubleDash = false;
+	let i = 0;
+	while (i < args.length && args[i].startsWith("-")) {
+		const arg = args[i];
+		if (arg === "--") {
+			sawDoubleDash = true;
+			i++;
+			break;
+		}
+		if (arg === "-") break;
+		if (["-F", "--field-separator", "-v", "--assign"].includes(arg)) {
+			if (i + 1 >= args.length) return bin;
+			i += 2;
+			continue;
+		}
+		if (/^-[Fv].+/.test(arg) || arg.startsWith("--field-separator=") || arg.startsWith("--assign=")) {
+			i++;
+			continue;
+		}
+		if (arg === "-e" || arg === "--source") {
+			if (i + 1 >= args.length) return bin;
+			programs.push(args[i + 1]);
+			i += 2;
+			continue;
+		}
+		if (arg.startsWith("--source=")) {
+			programs.push(arg.slice("--source=".length));
+			i++;
+			continue;
+		}
+		return bin;
+	}
+	if (programs.length === 0) {
+		if (i >= args.length) return bin;
+		programs.push(args[i]);
+		i++;
+	}
+	if (!sawDoubleDash) {
+		for (let j = i; j < args.length; j++) {
+			if (args[j] === "--") break;
+			if (args[j].length > 1 && args[j].startsWith("-")) return bin;
+		}
+	}
+	return programs.every(isReadOnlyAwkProgram) ? undefined : bin;
+}
+
 function checkShellWriteInvocation(inv: { bin: string; args: string[] }): string | undefined {
 	const { bin, args } = inv;
 	if (SHELL_WRITE_COMMANDS.has(bin)) return bin;
-	if (bin === "sed" && args.some((arg) => arg === "-i" || arg.startsWith("-i") || arg.startsWith("--in-place"))) return "sed -i";
+	if (bin === "sed" || bin === "gsed") return checkSedInvocation(bin, args);
+	if (bin === "awk" || bin === "gawk" || bin === "mawk" || bin === "nawk") return checkAwkInvocation(bin, args);
 	if ((bin === "perl" || bin === "ruby") && args.some((arg) => /^-[a-zA-Z]*i/.test(arg))) return `${bin} -i`;
 	if (bin === "find") {
 		const flag = args.find((arg) => ["-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf", "-fwrite", "-fls"].includes(arg));
