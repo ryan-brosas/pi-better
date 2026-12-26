@@ -2,6 +2,28 @@
 
 ## [Unreleased]
 
+### Added
+
+- Native zero-dependency Pi Fabric `better` capability provider (`fabric-provider.ts`) exposing `better.verify`, `better.audit_request`, `better.check_brief`, and `better.deepen` with closed input and output schemas, `context.participants` and `context.activity` streaming, and `session_shutdown` cleanup.
+- Pure delegation-contract auditor (`contract-audit.ts`) covering all 10 Pi Fabric `agents.*` actions (`spawn`, `run`, `handoff`, `create`, `setInstructions`, `enqueue`, `schedule`, `steer`, `ask`, `tell`) across authority drift, `worktree: true` `HEAD` path checks, `verify` inference and `protectTests` oracle-tamper conflicts, `cwd` validation, `autoCommit` and `autoMerge` conflicts, and `schema` conflicts, returning advisory `suggestedPatch` data without mutating arguments.
+- Opt-in zero-LLM Pi Fabric action-policy brief gate (`better.gateActorBriefs: true` in `settings.json`, `pi-fabric:action-policy:register:v1`) with action-class enforcement and a one-time warning on `session_start` when Pi Fabric declines or does not claim registration.
+- On-demand Pi skill `skills/better-delegation/SKILL.md` registered via `pi.skills` in `package.json`.
+- `/better-brief <brief>` command and prompt-template frontmatter support (`better: background | boomerang | brief`), plus inline brief rewriting across Pi Fabric `fabric_exec` or `codemode` payloads, inline `task`, `prompt`, or `message` strings, and `hc run` (`herdr spawn`) commands.
+- Dedicated `guard.ts` two-layer read-only boundary: helper-only `pi-fabric:host-policy:v1` emission (Layer 1) and ParseGap-hardened `tool_call`, shell, and `fabric_exec` lexical-scope validation (Layer 2) covering Pi core, Pi Fabric providers, MCP servers, Herdr Core (`hc`, `herdr-app`), Reflex (`reflex`), `ovnfs`, and `supercomputer`.
+- Post-rewrite verifier (`verify-rewrite.ts`) checking missing repo paths, dropped negative constraints, missing done checks, brief bloat, copied repo rules, and prompt-cache misses.
+- Offline eval suite (`evals/run.ts`), repository bootstrap docs (`AGENTS.md`, `CLAUDE.md`, `GLOSSARY.md`, `docs/adr/0001` through `0003`, `docs/internals/01_architecture.md`), `.githooks/pre-commit`, and GitHub Actions CI (`.github/workflows/ci.yml`).
+
+### Changed
+
+- Removed `pi-subagents` integration and tailored delegated brief hooks, prompts (`helper.md`, `brief.md`), and documentation to Pi Fabric actors, Herdr Core (`hc run`), and Reflex workflows.
+- Updated `askHelper` to strip `HC_TERMINAL_ID` and `HERDR_PANE_ID` so Reflex Permission Guard (`reflex-gate.ts`) and Herdr pane status stay isolated from disposable helpers.
+- Updated Layer 1 and Layer 2 recursion guards so read-only helpers can call `better.verify` and `better.audit_request` while blocking `better.check_brief` and `better.deepen`.
+
+### Fixed
+
+- Armed `/better-boomerang`'s `tool_call` guard only after `waitForIdle()` and cleared it in `finally` so in-flight turns are not interrupted and guards never leak.
+- Enforced `PI_BETTER_HELPER=1` isolation so helpers never register the `better` provider or action-policy hook, attach `discover` listeners, or emit withdrawal events on shutdown.
+
 ## [0.2.0] - 2026-11-13
 
 ### Highlights
