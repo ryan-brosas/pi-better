@@ -118,10 +118,12 @@ test("agents.enqueue normalizes Fabric actor_turn jobs and inferred defaults", (
 		{ kind: "prompt", prompt: "Continue the feature." },
 		{ prompt: "Continue the feature." },
 		{ kind: "agent", actorId: "w1", task: "Continue the feature." },
-		{ kind: "actor-turn", actorId: "w1", message: "Wrong hyphenated kind." },
+		{ kind: "actor-turn", actorId: "w1", task: "Wrong hyphenated kind." },
 	]) {
 		finding(audit(cwd, args, { action: "agents.enqueue" }), "missing_done_check");
 	}
+	// Hyphenated actor-turn is not recognized as actor_turn, so message is not selected as its brief.
+	assert.equal(audit(cwd, { kind: "actor-turn", actorId: "w1", message: "Wrong hyphenated kind." }, { action: "agents.enqueue" }).briefField, undefined);
 	// Schema-valid explicit kind: "actor_turn" and Fabric's actorId-inferred actor_turn skip one-shot done checks.
 	const explicit = audit(cwd, { kind: "actor_turn", actorId: "w1", message: "Continue the feature." }, { action: "agents.enqueue" });
 	assert.deepEqual(codes(explicit), []);
@@ -136,10 +138,18 @@ test("agents.schedule uses jobKind (not schedule trigger kind) for actor_turn vs
 		{ name: "nightly", kind: "cron", cronExpr: "0 2 * * *", payload: { prompt: "Continue the feature." } },
 		{ name: "nightly", kind: "interval", intervalMs: 60_000, jobKind: "prompt", payload: { prompt: "Continue." } },
 		{ name: "nightly", kind: "once", runAt: 1_800_000_000_000, jobKind: "agent", payload: { task: "Continue." } },
-		{ name: "nightly", kind: "cron", cronExpr: "0 2 * * *", jobKind: "actor-turn", payload: { actorId: "w1", message: "Wrong hyphen." } },
+		{ name: "nightly", kind: "cron", cronExpr: "0 2 * * *", jobKind: "actor-turn", payload: { actorId: "w1", prompt: "Wrong hyphen." } },
 	]) {
 		finding(audit(cwd, args, { action: "agents.schedule" }), "missing_done_check");
 	}
+	assert.equal(
+		audit(
+			cwd,
+			{ name: "nightly", kind: "cron", cronExpr: "0 2 * * *", jobKind: "actor-turn", payload: { actorId: "w1", message: "Wrong hyphen." } },
+			{ action: "agents.schedule" },
+		).briefField,
+		undefined,
+	);
 	const actorTurn = audit(
 		cwd,
 		{ name: "nightly", kind: "cron", cronExpr: "0 2 * * *", jobKind: "actor_turn", payload: { actorId: "w1", message: "Continue the feature." } },
@@ -149,15 +159,85 @@ test("agents.schedule uses jobKind (not schedule trigger kind) for actor_turn vs
 	assert.equal(actorTurn.briefField, "payload.message");
 }));
 
-test("job extraction respects brief, cwd, and verification precedence", () => withDirectory((cwd) => {
+test("job extraction matches Fabric payload-first precedence and job-kind brief selection", () => withDirectory((cwd) => {
 	mkdirSync(join(cwd, "nested"));
 	writeFileSync(join(cwd, "nested", "present.ts"), "");
-	const result = audit(cwd, { task: " ", prompt: "Read `present.ts`.", message: "/better ignored", payload: { cwd: "nested", verify: "node --version", task: "/better ignored" } }, { action: "agents.enqueue" });
-	assert.equal(result.briefField, "prompt");
-	assert.equal(result.effectiveCwd, join(cwd, "nested"));
-	assert.deepEqual(codes(result), []);
-	const disabled = audit(cwd, { task: "Continue.", verify: false, payload: { verify: "node --version" } }, { action: "agents.enqueue" });
-	finding(disabled, "missing_done_check");
+
+	// Fabric normalizePayload preserves payload fields over top-level params.
+	const payloadWins = audit(
+		cwd,
+		{
+			task: "Read `present.ts` and run `npm test`.",
+			payload: { cwd: "nested", task: "Read `present.ts`." },
+		},
+		{ action: "agents.enqueue" },
+	);
+	assert.equal(payloadWins.briefField, "payload.task");
+	assert.equal(payloadWins.effectiveCwd, join(cwd, "nested"));
+	finding(payloadWins, "missing_done_check");
+
+	const payloadMarker = audit(
+		cwd,
+		{
+			prompt: "Read `present.ts` and run `npm test`.",
+			payload: { cwd: "nested", verify: "node --version", task: "/better fix it" },
+		},
+		{ action: "agents.enqueue" },
+	);
+	assert.equal(payloadMarker.briefField, "payload.task");
+	finding(payloadMarker, "unchecked_better_marker");
+
+	// Effective payload.verify overrides top-level verify in both directions.
+	const payloadDisablesVerify = audit(
+		cwd,
+		{ task: "Continue.", verify: "node --version", payload: { verify: false } },
+		{ action: "agents.enqueue" },
+	);
+	finding(payloadDisablesVerify, "missing_done_check");
+	const payloadEnablesVerify = audit(
+		cwd,
+		{ task: "Continue.", verify: false, payload: { verify: "node --version" } },
+		{ action: "agents.enqueue" },
+	);
+	assert.deepEqual(codes(payloadEnablesVerify), []);
+
+	// Effective payload.readOnly overrides top-level readOnly.
+	assert.deepEqual(
+		codes(audit(cwd, { task: "Read-only inspection. Verify the result.", readOnly: false, payload: { readOnly: true } }, { action: "agents.enqueue" })),
+		[],
+	);
+	finding(
+		audit(cwd, { task: "Read-only inspection. Verify the result.", readOnly: true, payload: { readOnly: false } }, { action: "agents.enqueue" }),
+		"readonly_prose_missing_flag",
+	);
+
+	// actor_turn reads payload.message over args.message and ignores task/prompt.
+	const actorTurnOverride = audit(
+		cwd,
+		{ kind: "actor_turn", actorId: "w1", task: "/better ignored", message: "Top message.", payload: { message: "/better payload msg" } },
+		{ action: "agents.enqueue" },
+	);
+	assert.equal(actorTurnOverride.briefField, "payload.message");
+	finding(actorTurnOverride, "unchecked_better_marker");
+
+	// Blank string task does not fall through to prompt (matches Fabric factory-store.ts).
+	assert.equal(audit(cwd, { task: " ", prompt: "Read `present.ts`." }, { action: "agents.enqueue" }).briefField, undefined);
+
+	// agents.schedule dispatches payload only, ignoring stray top-level task/prompt/message.
+	const schedulePayloadOnly = audit(
+		cwd,
+		{
+			name: "nightly",
+			kind: "cron",
+			cronExpr: "0 2 * * *",
+			task: "Read `present.ts` and run `npm test`.",
+			payload: { cwd: "nested", prompt: "Read `present.ts`." },
+		},
+		{ action: "agents.schedule" },
+	);
+	assert.equal(schedulePayloadOnly.briefField, "payload.prompt");
+	finding(schedulePayloadOnly, "missing_done_check");
+
 	for (const payload of [null, [], "not an object"]) {
 		assert.equal(audit(cwd, { payload }, { action: "agents.enqueue" }).briefField, undefined);
 	}

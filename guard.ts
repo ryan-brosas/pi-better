@@ -668,6 +668,143 @@ function tokenizeSegment(segment: string): string[] {
 	return tokens;
 }
 
+function unwrapEnvArgs(tokens: readonly string[], start: number): number | undefined {
+	let j = start;
+	while (j < tokens.length) {
+		const arg = tokens[j];
+		if (arg === "--") return j + 1;
+		if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(arg)) {
+			j++;
+			continue;
+		}
+		if (!arg.startsWith("-")) return j;
+		if (["-i", "--ignore-environment", "-0", "--null", "-v", "--debug"].includes(arg)) {
+			j++;
+			continue;
+		}
+		if (["-u", "--unset", "-C", "--chdir"].includes(arg)) {
+			if (j + 1 >= tokens.length) return undefined;
+			j += 2;
+			continue;
+		}
+		if (arg.startsWith("--unset=") || arg.startsWith("--chdir=")) {
+			j++;
+			continue;
+		}
+		return undefined;
+	}
+	return j;
+}
+
+function unwrapTimeoutArgs(tokens: readonly string[], start: number): number | undefined {
+	let j = start;
+	while (j < tokens.length && tokens[j].startsWith("-")) {
+		const arg = tokens[j];
+		if (arg === "--") {
+			j++;
+			break;
+		}
+		if (["--preserve-status", "--foreground", "-v", "--verbose"].includes(arg)) {
+			j++;
+			continue;
+		}
+		if (["-k", "--kill-after", "-s", "--signal"].includes(arg)) {
+			if (j + 1 >= tokens.length) return undefined;
+			j += 2;
+			continue;
+		}
+		if (/^-[ks].+/.test(arg) || arg.startsWith("--kill-after=") || arg.startsWith("--signal=")) {
+			j++;
+			continue;
+		}
+		return undefined;
+	}
+	if (j >= tokens.length || !/^[0-9]+(?:\.[0-9]+)?[smhd]?$/.test(tokens[j])) return undefined;
+	j++;
+	return j < tokens.length ? j : undefined;
+}
+
+function unwrapFlaggedWrapper(
+	tokens: readonly string[],
+	start: number,
+	boolFlags: readonly string[],
+	valueFlags: readonly string[],
+	inlineFlag?: (arg: string) => boolean,
+): number | undefined {
+	let j = start;
+	while (j < tokens.length && tokens[j].startsWith("-")) {
+		const arg = tokens[j];
+		if (arg === "--") {
+			j++;
+			break;
+		}
+		if (boolFlags.includes(arg)) {
+			j++;
+			continue;
+		}
+		if (valueFlags.includes(arg)) {
+			if (j + 1 >= tokens.length) return undefined;
+			j += 2;
+			continue;
+		}
+		if (inlineFlag?.(arg)) {
+			j++;
+			continue;
+		}
+		return undefined;
+	}
+	return j < tokens.length ? j : undefined;
+}
+
+function unwrapWrapperCommand(cmd: string, tokens: readonly string[], start: number): number | undefined {
+	if (cmd === "env") return unwrapEnvArgs(tokens, start);
+	if (cmd === "timeout") return unwrapTimeoutArgs(tokens, start);
+	if (cmd === "time") return unwrapFlaggedWrapper(tokens, start, ["-p", "-v", "--verbose", "--portability", "-q", "--quiet"], []);
+	if (cmd === "command") return unwrapFlaggedWrapper(tokens, start, ["-p"], []);
+	if (cmd === "exec" || cmd === "builtin") return unwrapFlaggedWrapper(tokens, start, [], []);
+	if (cmd === "unbuffer") return unwrapFlaggedWrapper(tokens, start, ["-p"], []);
+	if (cmd === "sudo") {
+		return unwrapFlaggedWrapper(
+			tokens,
+			start,
+			["-n", "-E", "--non-interactive", "--preserve-env"],
+			["-u", "-g", "-D", "--user", "--group", "--chdir"],
+			(arg) => arg.startsWith("--user=") || arg.startsWith("--group=") || arg.startsWith("--chdir="),
+		);
+	}
+	if (cmd === "nice") {
+		return unwrapFlaggedWrapper(
+			tokens,
+			start,
+			[],
+			["-n", "--adjustment"],
+			(arg) => /^-(?:n)?[0-9]+$/.test(arg) || arg.startsWith("--adjustment="),
+		);
+	}
+	if (cmd === "ionice") {
+		return unwrapFlaggedWrapper(
+			tokens,
+			start,
+			["-t", "--ignore"],
+			["-c", "-n", "--class", "--classdata"],
+			(arg) => /^-c[0-3]$/.test(arg) || /^-n[0-7]$/.test(arg) || arg.startsWith("--class=") || arg.startsWith("--classdata="),
+		);
+	}
+	if (cmd === "stdbuf") {
+		return unwrapFlaggedWrapper(
+			tokens,
+			start,
+			[],
+			["-i", "-o", "-e", "--input", "--output", "--error"],
+			(arg) => /^-[ioe].+/.test(arg) || arg.startsWith("--input=") || arg.startsWith("--output=") || arg.startsWith("--error="),
+		);
+	}
+	if (cmd === "busybox") {
+		return start < tokens.length && !tokens[start].startsWith("-") ? start : undefined;
+	}
+	return undefined;
+}
+
 function parseShellInvocation(segment: string): { bin: string; args: string[] } | undefined {
 	const tokens = tokenizeSegment(segment);
 	let idx = 0;
@@ -677,51 +814,21 @@ function parseShellInvocation(segment: string): { bin: string; args: string[] } 
 			idx++;
 			continue;
 		}
-		if (tok === "env") {
-			let j = idx + 1;
-			let splitString = false;
-			while (j < tokens.length && (tokens[j].startsWith("-") || /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[j]))) {
-				const arg = tokens[j];
-				if (arg === "-S" || arg.startsWith("-S") || arg === "--split-string" || arg.startsWith("--split-string=")) {
-					splitString = true;
-					break;
-				}
-				j += (arg === "-u" || arg === "-C") && j + 1 < tokens.length ? 2 : 1;
-			}
-			if (splitString) break;
-			idx = j;
+		if (tok === "!" && idx + 1 < tokens.length) {
+			idx++;
 			continue;
 		}
-		if (tok === "timeout") {
-			idx++;
-			while (idx < tokens.length && tokens[idx].startsWith("-")) {
-				idx += (tokens[idx] === "-k" || tokens[idx] === "-s") && idx + 1 < tokens.length ? 2 : 1;
-			}
-			if (idx < tokens.length) idx++; // duration
-			continue;
-		}
-		if (tok === "nohup" || tok === "command" || tok === "exec" || tok === "builtin" || tok === "time" || tok === "!") {
-			idx++;
-			while (tok === "time" && idx < tokens.length && tokens[idx].startsWith("-")) idx++;
-			continue;
-		}
-		if (tok === "sudo" || tok === "nice" || tok === "ionice" || tok === "stdbuf") {
-			idx++;
-			while (idx < tokens.length && tokens[idx].startsWith("-")) {
-				const takesValue = ["-n", "-c", "-p", "-u", "-g", "-i", "-o", "-e", "-D"].includes(tokens[idx]);
-				idx += takesValue && idx + 1 < tokens.length ? 2 : 1;
-			}
-			continue;
-		}
-		if (tok === "busybox" || tok === "unbuffer") {
-			idx++;
+		const cmd = tok.split("/").pop() || tok;
+		const nextIdx = unwrapWrapperCommand(cmd, tokens, idx + 1);
+		if (nextIdx !== undefined) {
+			idx = nextIdx;
 			continue;
 		}
 		break;
 	}
 	const rawBin = tokens[idx];
 	if (!rawBin) return undefined;
-	const bin = rawBin.split("/").pop() ?? rawBin;
+	const bin = rawBin.split("/").pop() || rawBin;
 	return { bin, args: tokens.slice(idx + 1) };
 }
 
@@ -1016,6 +1123,12 @@ const SHELL_WRITE_COMMANDS = new Set([
 	"pkill",
 	"reboot",
 	"shutdown",
+	"chroot",
+	"su",
+	"doas",
+	"runuser",
+	"script",
+	"setsid",
 ]);
 
 function shellWriteRedirect(command: string): string | undefined {
@@ -1063,21 +1176,44 @@ function checkShellWriteInvocation(inv: { bin: string; args: string[] }): string
 	if (bin === "git") {
 		let idx = 0;
 		while (idx < args.length && args[idx].startsWith("-")) {
-			idx += ["-C", "-c"].includes(args[idx]) && idx + 1 < args.length ? 2 : 1;
+			const flag = args[idx];
+			if (flag === "-c" || flag.startsWith("-c") || flag === "--config-env" || flag.startsWith("--config-env=")) {
+				return "git -c";
+			}
+			idx += ["-C", "--git-dir", "--work-tree", "--namespace", "--super-prefix"].includes(flag) && idx + 1 < args.length ? 2 : 1;
 		}
 		const sub = args[idx];
 		if (!sub) return undefined;
 		const rest = args.slice(idx + 1);
-		const readSubs = new Set(["status", "log", "diff", "show", "rev-parse", "ls-files", "blame", "grep", "describe", "cat-file", "name-rev", "merge-base", "shortlog", "for-each-ref", "reflog"]);
-		if (readSubs.has(sub)) return undefined;
+		const hasOutputOption = rest.some((arg) => arg === "--output" || arg.startsWith("--output="));
+		const readSubs = new Set(["status", "log", "diff", "show", "rev-parse", "ls-files", "blame", "grep", "describe", "cat-file", "name-rev", "merge-base", "shortlog", "for-each-ref"]);
+		if (readSubs.has(sub)) {
+			if (hasOutputOption) return `git ${sub} --output`;
+			if (sub === "grep" && rest.some((arg) => arg === "-O" || arg.startsWith("-O") || arg === "--open-files-in-pager" || arg.startsWith("--open-files-in-pager="))) {
+				return "git grep -O";
+			}
+			return undefined;
+		}
+		if (sub === "reflog") {
+			if (hasOutputOption) return "git reflog --output";
+			if (rest.length === 0) return undefined;
+			if (rest[0] === "show" || rest[0] === "list" || rest[0] === "exists") return undefined;
+			if (rest[0].startsWith("-") && !rest.some((arg) => ["expire", "delete", "drop", "write"].includes(arg))) return undefined;
+			return `git reflog ${rest[0]}`;
+		}
 		if (sub === "remote") {
 			if (rest.length === 0 || rest.every((arg) => arg === "-v" || arg === "--verbose") || rest[0] === "show" || rest[0] === "get-url") return undefined;
 			return `git remote ${rest[0]}`;
 		}
-		if (sub === "branch" || sub === "tag" || sub === "stash") {
+		if (sub === "branch" || sub === "tag") {
 			if (rest.length === 0) return undefined;
 			if (rest.every((arg) => ["-a", "-r", "-v", "-vv", "--list", "--show-current", "--contains", "--no-contains", "--merged", "--no-merged"].includes(arg))) return undefined;
 			return `git ${sub}`;
+		}
+		if (sub === "stash") {
+			if (hasOutputOption) return "git stash --output";
+			if (rest[0] === "list" || rest[0] === "show") return undefined;
+			return `git stash${rest[0] ? ` ${rest[0]}` : ""}`;
 		}
 		if (sub === "config") {
 			if (rest.some((arg) => arg === "--get" || arg === "--list" || arg === "-l" || arg === "--get-all" || arg === "--get-regexp")) return undefined;
@@ -1126,8 +1262,21 @@ function checkShellWriteInvocation(inv: { bin: string; args: string[] }): string
 		if (args.length > 0 && args.every((arg) => ["--version", "-v", "-V", "--help", "-h"].includes(arg))) return undefined;
 		return bin;
 	}
-	if (bin === "env" && args.some((arg) => arg === "-S" || arg.startsWith("-S") || arg === "--split-string" || arg.startsWith("--split-string="))) {
-		return "env -S";
+	if (bin === "env") {
+		if (args.length === 0 || isVersionOrHelpOnly(args)) return undefined;
+		if (args.some((arg) => arg === "-S" || arg.startsWith("-S") || arg === "--split-string" || arg.startsWith("--split-string="))) {
+			return "env -S";
+		}
+		return "env";
+	}
+	if (bin === "command") {
+		if (isVersionOrHelpOnly(args)) return undefined;
+		if (args.length >= 2 && (args[0] === "-v" || args[0] === "-V" || args[0] === "-pv" || args[0] === "-pV")) return undefined;
+		return "command";
+	}
+	if (["timeout", "time", "nohup", "exec", "builtin", "sudo", "nice", "ionice", "stdbuf", "busybox", "unbuffer"].includes(bin)) {
+		if (isVersionOrHelpOnly(args)) return undefined;
+		return bin;
 	}
 	if (bin === "source" || bin === ".") return bin;
 	return undefined;
@@ -1689,4 +1838,3 @@ export function helperToolBlock(toolName: string, activeTools: string[], input?:
 	}
 	return undefined;
 }
-

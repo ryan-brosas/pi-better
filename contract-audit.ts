@@ -216,6 +216,7 @@ type AddFinding = (code: string, severity: DelegationFindingSeverity, field: str
 
 interface ResolvedAuditTarget {
 	actionClass: DelegationActionClass;
+	effectiveArgs: Record<string, unknown>;
 	brief: string | undefined;
 	briefField: string | undefined;
 	verify: unknown;
@@ -225,13 +226,49 @@ interface ResolvedAuditTarget {
 	verification: RewriteVerification | undefined;
 }
 
-function resolveBriefField(
-	spec: ActionSpec,
+function mergeJobArgs(
+	action: string,
+	args: Record<string, unknown>,
+	payload: Record<string, unknown> | undefined,
+): Record<string, unknown> {
+	if (action === "agents.schedule") return payload ? { ...payload } : {};
+	if (!payload) return args;
+	const merged: Record<string, unknown> = { ...args };
+	for (const [key, value] of Object.entries(payload)) {
+		if (value !== undefined) merged[key] = value;
+	}
+	return merged;
+}
+
+function resolveJobBriefField(
+	action: string,
+	jobKind: string | undefined,
 	args: Record<string, unknown>,
 	payload: Record<string, unknown> | undefined,
 ): { brief?: string; briefField?: string } {
+	const keys = jobKind === "actor_turn" ? (["message"] as const) : (["task", "prompt"] as const);
+	for (const key of keys) {
+		if (payload && payload[key] !== undefined) {
+			if (typeof payload[key] === "string") {
+				return payload[key].trim().length > 0 ? { brief: payload[key], briefField: `payload.${key}` } : {};
+			}
+			continue;
+		}
+		if (action === "agents.enqueue" && args[key] !== undefined) {
+			if (typeof args[key] === "string") {
+				return args[key].trim().length > 0 ? { brief: args[key], briefField: key } : {};
+			}
+		}
+	}
+	return {};
+}
+
+function resolveBriefField(
+	spec: ActionSpec,
+	args: Record<string, unknown>,
+): { brief?: string; briefField?: string } {
 	for (const field of spec.briefFields) {
-		const value = field.startsWith("payload.") ? payload?.[field.slice(8)] : args[field];
+		const value = args[field];
 		if (firstString(value) !== undefined) return { brief: value as string, briefField: field };
 	}
 	return {};
@@ -261,7 +298,7 @@ function resolveEffectiveCwd(
 	return { effectiveCwd, invalidCwd };
 }
 
-function resolveJobKind(action: string, args: Record<string, unknown>): string | undefined {
+export function resolveJobKind(action: string, args: Record<string, unknown>): string | undefined {
 	if (action === "agents.enqueue") {
 		return firstString(args.kind) ?? (firstString(args.actorId) ? "actor_turn" : "prompt");
 	}
@@ -277,9 +314,11 @@ function resolveAuditTarget(input: DelegationAuditInput, add: AddFinding): Resol
 	const actionClass = spec.actionClass;
 	const payload = actionClass === "job" && isPlainObject(args.payload) ? args.payload : undefined;
 	const jobKind = actionClass === "job" ? resolveJobKind(input.action, args) : undefined;
-	const { brief, briefField } = resolveBriefField(spec, args, payload);
+	const effectiveArgs = actionClass === "job" ? mergeJobArgs(input.action, args, payload) : args;
+	const { brief, briefField } =
+		actionClass === "job" ? resolveJobBriefField(input.action, jobKind, args, payload) : resolveBriefField(spec, args);
 	const explicitCwd = actionClass === "message" ? undefined : actionClass === "job" ? args.cwd ?? payload?.cwd : args.cwd;
-	const verify = actionClass === "one_shot" || actionClass === "job" ? args.verify ?? payload?.verify : undefined;
+	const verify = actionClass === "one_shot" || actionClass === "job" ? effectiveArgs.verify : undefined;
 	const requiresDoneCheck = actionClass === "one_shot" || (actionClass === "job" && jobKind !== "actor_turn");
 	const { effectiveCwd, invalidCwd } = resolveEffectiveCwd(input.cwd, explicitCwd, add);
 
@@ -295,7 +334,7 @@ function resolveAuditTarget(input: DelegationAuditInput, add: AddFinding): Resol
 			}
 		}
 	}
-	return { actionClass, brief, briefField, verify, requiresDoneCheck, effectiveCwd, invalidCwd, verification };
+	return { actionClass, effectiveArgs, brief, briefField, verify, requiresDoneCheck, effectiveCwd, invalidCwd, verification };
 }
 
 function auditVerificationContract(
@@ -489,12 +528,12 @@ export function auditDelegationRequest(input: DelegationAuditInput): DelegationA
 	if (target.actionClass !== "message") {
 		const verifyCommand = auditVerificationContract(target, input.defaultVerifyCommand, add, suggestedPatch);
 		const paths = target.brief === undefined ? [] : citedPaths(target.brief, target.invalidCwd ? undefined : target.effectiveCwd);
-		auditWorktreeContract(target, input.args, input.checkGitHead, paths, verifyCommand, add);
+		auditWorktreeContract(target, target.effectiveArgs, input.checkGitHead, paths, verifyCommand, add);
 		if (target.brief !== undefined) {
 			const positiveText = positiveEditText(target.brief);
 			const edits = editRequests(positiveText);
-			auditAuthorityContract(target, input.args, target.brief, positiveText, edits, paths, verifyCommand, add, suggestedPatch);
-			auditOracleAndOutputContract(target, input.args, target.brief, edits, verifyCommand, add);
+			auditAuthorityContract(target, target.effectiveArgs, target.brief, positiveText, edits, paths, verifyCommand, add, suggestedPatch);
+			auditOracleAndOutputContract(target, target.effectiveArgs, target.brief, edits, verifyCommand, add);
 		}
 	}
 	return {

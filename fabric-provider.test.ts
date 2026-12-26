@@ -285,7 +285,7 @@ test("better.check_brief with optional request returns contractAudit and suggest
 			/missing_paths:.*src\/a\.ts/,
 		);
 
-		// Nested payload args for agents.enqueue are cloned rather than mutated.
+		// Nested payload args for agents.enqueue are cloned rather than mutated, and payload beats top-level.
 		nextImproved = "Only edit `src/a.ts` and run `npm test`.";
 		const frozenPayload = Object.freeze({ prompt: "old" });
 		const frozenJob = Object.freeze({ payload: frozenPayload });
@@ -298,6 +298,17 @@ test("better.check_brief with optional request returns contractAudit and suggest
 		assert.equal(jobRes.contractAudit.ok, true);
 		assert.equal(jobRes.contractAudit.briefField, "payload.prompt");
 		assert.deepEqual(jobRes.suggestedPatch, { writableRoots: ["src"] });
+
+		const conflictingPayload = Object.freeze({ task: "unchecked payload brief" });
+		const conflictingJob = Object.freeze({ task: "Top brief with `npm test`.", payload: conflictingPayload });
+		const conflictRes = (await provider.invoke(
+			"check_brief",
+			{ brief: "edit a.ts", request: { action: "agents.enqueue", args: conflictingJob } },
+			context({ cwd: dir }),
+		)) as Record<string, any>;
+		assert.equal(conflictingPayload.task, "unchecked payload brief");
+		assert.equal(conflictRes.contractAudit.ok, true);
+		assert.equal(conflictRes.contractAudit.briefField, "payload.task");
 
 		// Invalid request fails fast before invoking the helper.
 		const before = helperCalls;
@@ -808,8 +819,17 @@ test("better action policy hook gates actor briefs across all 10 actions only wh
 		deny("agents.create", { instructions: "/better" }, /better\.check_brief/);
 		deny("agents.setInstructions", { actor: "w1", instructions: "/better review" }, /better\.check_brief/);
 		deny("agents.enqueue", { task: "/better fix auth" }, /better\.check_brief/);
-		deny("agents.schedule", { message: "/better fix auth" }, /better\.check_brief/);
+		deny(
+			"agents.schedule",
+			{ name: "nightly", kind: "cron", cronExpr: "0 2 * * *", jobKind: "actor_turn", payload: { actorId: "w1", message: "/better fix auth" } },
+			/better\.check_brief/,
+		);
 		deny("agents.enqueue", { payload: { prompt: "/better fix auth" } }, /better\.check_brief/);
+		deny(
+			"agents.enqueue",
+			{ task: "Fix `src/a.ts` and run `npm test`.", payload: { task: "Fix `src/a.ts`." } },
+			/better\.check_brief/,
+		);
 		deny("agents.schedule", { payload: { task: "\n/better fix auth" } }, /better\.check_brief/);
 		deny("agents.steer", { actor: "w1", message: "/better adjust" }, /better\.check_brief/);
 		deny("agents.ask", { actor: "w1", prompt: "/better check" }, /better\.check_brief/);

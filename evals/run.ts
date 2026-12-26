@@ -235,9 +235,15 @@ check("guard precision: lexical scopes avoid false positives, block nested shado
 	assert.equal(shellWriteBlock("git remote -v"), undefined);
 	assert.equal(shellWriteBlock("git remote show origin"), undefined);
 	assert.equal(shellWriteBlock("git remote get-url origin"), undefined);
+	assert.equal(shellWriteBlock("/usr/bin/env -u FOO git status"), undefined);
+	assert.equal(shellWriteBlock("git reflog show"), undefined);
 	assert.ok(shellWriteBlock("git remote add evil https://example.com/repo.git"));
 	assert.ok(shellWriteBlock("git remote remove origin"));
 	assert.ok(shellWriteBlock("git remote rename origin upstream"));
+	assert.ok(shellWriteBlock("/usr/bin/env rm /tmp/x"));
+	assert.ok(shellWriteBlock("/usr/bin/timeout 10 bash script.sh"));
+	assert.ok(shellWriteBlock("git diff --output=/tmp/x"));
+	assert.ok(shellWriteBlock("git reflog expire --all"));
 
 	assert.equal(isReadOnlyFabricRef("better.audit_request"), true);
 	const policy = buildHelperFabricHostPolicy(["read", "bash"]);

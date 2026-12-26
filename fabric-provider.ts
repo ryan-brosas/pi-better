@@ -6,6 +6,7 @@ import {
 	auditDelegationRequest,
 	DELEGATION_ACTIONS,
 	isDelegationAction,
+	resolveJobKind,
 	type DelegationAction,
 	type DelegationActionClass,
 	type DelegationAuditInput,
@@ -1018,6 +1019,36 @@ function parseCheckBriefRequest(raw: unknown): ParsedCheckBriefRequest | undefin
 	};
 }
 
+function withRewrittenJobBrief(
+	action: "agents.enqueue" | "agents.schedule",
+	cloned: Record<string, unknown>,
+	rawArgs: Record<string, unknown>,
+	improved: string,
+): Record<string, unknown> {
+	const keys = resolveJobKind(action, rawArgs) === "actor_turn" ? (["message"] as const) : (["task", "prompt"] as const);
+	const payload = isPlainObject(rawArgs.payload) ? rawArgs.payload : undefined;
+	if (action === "agents.schedule") {
+		const payloadCopy: Record<string, unknown> = payload ? { ...payload } : {};
+		const targetKey = keys.find((key) => typeof payloadCopy[key] === "string") ?? keys[0];
+		payloadCopy[targetKey] = improved;
+		cloned.payload = payloadCopy;
+		return cloned;
+	}
+	for (const key of keys) {
+		if (payload && typeof payload[key] === "string") {
+			cloned.payload = { ...payload, [key]: improved };
+			return cloned;
+		}
+		if (typeof cloned[key] === "string") {
+			cloned[key] = improved;
+			return cloned;
+		}
+	}
+	if (payload) cloned.payload = { ...payload, [keys[0]]: improved };
+	else cloned[keys[0]] = improved;
+	return cloned;
+}
+
 function hasNonEmptyString(value: unknown): boolean {
 	return typeof value === "string" && value.trim().length > 0;
 }
@@ -1037,24 +1068,7 @@ function withRewrittenBrief(
 		return cloned;
 	}
 	if (action === "agents.enqueue" || action === "agents.schedule") {
-		for (const key of ["task", "prompt", "message"] as const) {
-			if (hasNonEmptyString(cloned[key])) {
-				cloned[key] = improved;
-				return cloned;
-			}
-		}
-		if (isPlainObject(rawArgs.payload)) {
-			const payloadCopy: Record<string, unknown> = { ...rawArgs.payload };
-			for (const key of ["task", "prompt", "message"] as const) {
-				if (hasNonEmptyString(payloadCopy[key])) {
-					payloadCopy[key] = improved;
-					cloned.payload = payloadCopy;
-					return cloned;
-				}
-			}
-		}
-		cloned.task = improved;
-		return cloned;
+		return withRewrittenJobBrief(action, cloned, rawArgs, improved);
 	}
 	for (const key of ["message", "prompt", "task"] as const) {
 		if (hasNonEmptyString(cloned[key])) {

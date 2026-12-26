@@ -17,26 +17,34 @@ if [ -e "$REPO_ROOT/node_modules" ] && [ ! -e "$STAGE_DIR/node_modules" ] && [ !
 fi
 
 pi_peers_dir=""
-for dir in \
-  "${PI_PACKAGES_DIR:-}" \
-  "${HOME:-}/.bun/install/global/node_modules/@earendil-works" \
-  "/opt/homebrew/lib/node_modules/@earendil-works/pi-coding-agent/node_modules/@earendil-works" \
-  "/usr/local/lib/node_modules/@earendil-works/pi-coding-agent/node_modules/@earendil-works"
-do
-  if [ -n "$dir" ] && [ -f "$dir/pi-tui/dist/index.js" ]; then
-    pi_peers_dir="$dir"
-    break
+if [ -n "${PI_PACKAGES_DIR:-}" ]; then
+  if [ -f "$PI_PACKAGES_DIR/pi-tui/dist/index.js" ]; then
+    pi_peers_dir="$PI_PACKAGES_DIR"
   fi
-done
+else
+  for dir in \
+    "$REPO_ROOT/node_modules/@earendil-works" \
+    "${HOME:-}/.bun/install/global/node_modules/@earendil-works" \
+    "/opt/homebrew/lib/node_modules/@earendil-works/pi-coding-agent/node_modules/@earendil-works" \
+    "/usr/local/lib/node_modules/@earendil-works/pi-coding-agent/node_modules/@earendil-works" \
+    "/opt/homebrew/lib/node_modules/@earendil-works" \
+    "/usr/local/lib/node_modules/@earendil-works"
+  do
+    if [ -n "$dir" ] && [ -f "$dir/pi-tui/dist/index.js" ]; then
+      pi_peers_dir="$dir"
+      break
+    fi
+  done
+fi
 
-pi_coding_agent_dts=""
+has_pi_coding_agent_dts=0
 if [ -n "$pi_peers_dir" ]; then
   for candidate in \
     "$pi_peers_dir/pi-coding-agent/dist/index.d.ts" \
     "$(dirname "$(dirname "$pi_peers_dir")")/dist/index.d.ts"
   do
     if [ -f "$candidate" ]; then
-      pi_coding_agent_dts="$candidate"
+      has_pi_coding_agent_dts=1
       break
     fi
   done
@@ -45,36 +53,8 @@ fi
 cd "$STAGE_DIR"
 
 status=0
-if [ -n "$pi_peers_dir" ] && [ -n "$pi_coding_agent_dts" ] && [ -x node_modules/.bin/tsc ]; then
-  PI_PEERS_DIR="$pi_peers_dir" \
-  PI_CODING_AGENT_DTS="$pi_coding_agent_dts" \
-  STAGE_TSCONFIG="$STAGE_DIR/.pre-commit.tsconfig.json" \
-  node -e '
-    const fs = require("node:fs");
-    const path = require("node:path");
-    const peers = process.env.PI_PEERS_DIR;
-    const agentDts = process.env.PI_CODING_AGENT_DTS;
-    const stageTypes = path.join(process.cwd(), "node_modules", "@types");
-    const peerTypes = path.join(path.dirname(peers), "@types");
-    const typeRoots = [
-      peerTypes,
-      stageTypes,
-      "/usr/local/lib/node_modules/@earendil-works/pi-coding-agent/node_modules/@types",
-      "/opt/homebrew/lib/node_modules/@earendil-works/pi-coding-agent/node_modules/@types",
-    ].filter((dir, i, arr) => dir && arr.indexOf(dir) === i);
-    const cfg = {
-      extends: "./tsconfig.json",
-      compilerOptions: {
-        typeRoots,
-        paths: {
-          "@earendil-works/pi-coding-agent": [agentDts],
-          "@earendil-works/*": [path.join(peers, "*", "dist", "index.d.ts")],
-        },
-      },
-    };
-    fs.writeFileSync(process.env.STAGE_TSCONFIG, JSON.stringify(cfg, null, 2));
-  '
-  { PI_PACKAGES_DIR="$pi_peers_dir" npm test && ./node_modules/.bin/tsc -p "$STAGE_DIR/.pre-commit.tsconfig.json" && npm run eval; } > "$STAGE_DIR/.pre-commit.log" 2>&1 || status=$?
+if [ -n "$pi_peers_dir" ] && [ "$has_pi_coding_agent_dts" -eq 1 ] && [ -x node_modules/.bin/tsc ]; then
+  { PI_PACKAGES_DIR="$pi_peers_dir" npm run verify; } > "$STAGE_DIR/.pre-commit.log" 2>&1 || status=$?
 else
   { node --test better.test.ts guard.test.ts verify-rewrite.test.ts contract-audit.test.ts fabric-provider.test.ts && npm run eval; } > "$STAGE_DIR/.pre-commit.log" 2>&1 || status=$?
 fi

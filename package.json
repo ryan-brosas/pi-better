@@ -25,7 +25,7 @@
   ],
   "scripts": {
     "test": "node --test better.test.ts guard.test.ts verify-rewrite.test.ts contract-audit.test.ts fabric-provider.test.ts progress.test.ts brief-hooks.test.ts",
-    "typecheck": "tsc -p tsconfig.json",
+    "typecheck": "node scripts/typecheck.mjs",
     "eval": "node evals/run.ts",
     "verify": "npm test && npm run typecheck && npm run eval"
   },

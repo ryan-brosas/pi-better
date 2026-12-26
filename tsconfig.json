@@ -1,5 +1,7 @@
 {
-  // Type-check only. Pi loads index.ts with its own loader; the paths point the Pi imports at the global install.
+  // Base compiler options. Standalone `npm run typecheck` runs `scripts/typecheck.mjs`,
+  // which resolves `@earendil-works/*` and `@types` from `PI_PACKAGES_DIR`, local `node_modules`,
+  // or host global installs without hardcoding user-specific paths.
   "compilerOptions": {
     "target": "ES2022",
     "module": "NodeNext",
@@ -10,21 +12,14 @@
     "allowImportingTsExtensions": true,
     "types": ["node"],
     "typeRoots": [
-      "./node_modules/@types",
-      "/home/utopia/.bun/install/global/node_modules/@types",
-      "/opt/homebrew/lib/node_modules/@earendil-works/pi-coding-agent/node_modules/@types",
-      "/usr/local/lib/node_modules/@earendil-works/pi-coding-agent/node_modules/@types"
+      "./node_modules/@types"
     ],
     "paths": {
       "@earendil-works/pi-coding-agent": [
-        "/home/utopia/.bun/install/global/node_modules/@earendil-works/pi-coding-agent/dist/index.d.ts",
-        "/opt/homebrew/lib/node_modules/@earendil-works/pi-coding-agent/dist/index.d.ts",
-        "/usr/local/lib/node_modules/@earendil-works/pi-coding-agent/dist/index.d.ts"
+        "./node_modules/@earendil-works/pi-coding-agent/dist/index.d.ts"
       ],
       "@earendil-works/*": [
-        "/home/utopia/.bun/install/global/node_modules/@earendil-works/*/dist/index.d.ts",
-        "/opt/homebrew/lib/node_modules/@earendil-works/pi-coding-agent/node_modules/@earendil-works/*/dist/index.d.ts",
-        "/usr/local/lib/node_modules/@earendil-works/pi-coding-agent/node_modules/@earendil-works/*/dist/index.d.ts"
+        "./node_modules/@earendil-works/*/dist/index.d.ts"
       ]
     }
   },
